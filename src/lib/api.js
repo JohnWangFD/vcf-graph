@@ -1,0 +1,47 @@
+const BASE = ''
+
+export async function fetchContacts() {
+  const r = await fetch(`${BASE}/api/contacts`)
+  if (!r.ok) throw new Error('HTTP ' + r.status)
+  return r.json()
+}
+
+export async function fetchLayout() {
+  const r = await fetch(`${BASE}/api/layout`)
+  if (!r.ok) throw new Error('HTTP ' + r.status)
+  return r.json()
+}
+
+export async function recomputeLayout() {
+  const r = await fetch(`${BASE}/api/layout?recompute=1`)
+  if (!r.ok) throw new Error('HTTP ' + r.status)
+  return r.json()
+}
+
+export async function reloadContacts() {
+  const r = await fetch(`${BASE}/api/reload`)
+  if (!r.ok) throw new Error('HTTP ' + r.status)
+  return r.json()
+}
+
+export async function fetchContact(uid) {
+  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(uid)}`)
+  if (!r.ok) throw new Error('HTTP ' + r.status)
+  return r.json()
+}
+
+export async function saveContact(contact) {
+  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(contact.uid || contact.id)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(contact)
+  })
+  if (!r.ok) throw new Error('HTTP ' + r.status)
+  return r.json()
+}
+
+export async function searchContacts(q) {
+  const r = await fetch(`${BASE}/api/search?q=${encodeURIComponent(q)}`)
+  if (!r.ok) throw new Error('HTTP ' + r.status)
+  return r.json()
+}

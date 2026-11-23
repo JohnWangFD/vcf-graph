@@ -1,0 +1,207 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { buildGraph } from './lib/graph.js'
+import { fetchContacts, reloadContacts, saveContact, fetchLayout, recomputeLayout } from './lib/api.js'
+import GraphView from './components/GraphView.jsx'
+import Sidebar from './components/Sidebar.jsx'
+import DetailPanel from './components/DetailPanel.jsx'
+
+const EMPTY_FILTERS = { hiddenCategories: [], collapseCategories: false }
+
+export default function App () {
+  const [contacts, setContacts] = useState([])
+  const [positions, setPositions] = useState(null)
+  const [filters, setFilters] = useState(EMPTY_FILTERS)
+  const [search, setSearch] = useState('')
+  const [selected, setSelected] = useState(null)
+  const [focus, setFocus] = useState(null)
+  const [dragging, setDragging] = useState(false)
+  const [error, setError] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [hover, setHover] = useState(null) // { data, pos }
+  const [theme, setTheme] = useState(() =>
+    window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+  )
+
+  useEffect(() => {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)')
+    const handler = (e) => setTheme(e.matches ? 'dark' : 'light')
+    if (mq.addEventListener) mq.addEventListener('change', handler)
+    else mq.addListener(handler)
+    return () => {
+      if (mq.removeEventListener) mq.removeEventListener('change', handler)
+      else mq.removeListener(handler)
+    }
+  }, [])
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme)
+  }, [theme])
+  const actionsRef = useRef(null)
+  const focusNonce = useRef(0)
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    try {
+      const [data, pos] = await Promise.all([reloadContacts(), fetchLayout()])
+      setContacts(data)
+      setPositions(pos)
+      setError(null)
+    } catch (e) {
+      setError('Failed to load contacts: ' + e.message)
+    } finally {
+      setLoading(false)
+    }
+  }, [])
+
+  useEffect(() => { load() }, [load])
+
+  const graph = useMemo(() => buildGraph(contacts), [contacts])
+
+  useEffect(() => {
+    if (!selected) return
+    const ok =
+      (selected.kind === 'person' && graph.contactById.has(selected.personId)) ||
+      ((selected.kind === 'category' || selected.kind === 'subcategory' || selected.kind === 'subsubcategory') && graph.categoryById.has(selected.id))
+    if (!ok) setSelected(null)
+  }, [graph]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const toggleCategory = id =>
+    setFilters(f => ({
+      ...f,
+      hiddenCategories: f.hiddenCategories.includes(id)
+        ? f.hiddenCategories.filter(x => x !== id)
+        : [...f.hiddenCategories, id]
+    }))
+
+  const setCollapse = v => setFilters(f => ({ ...f, collapseCategories: v }))
+
+  const focusPerson = contact => {
+    if (!contact) return
+    focusNonce.current += 1
+    setSelected({ kind: 'person', id: 'p:' + contact.id, personId: contact.id })
+    setFocus({ id: 'p:' + contact.id, nonce: focusNonce.current })
+  }
+
+  const onNodeSelect = data => setSelected(data ? { ...data } : null)
+
+  const onSaveContact = useCallback(async (updated) => {
+    setSaving(true)
+    try {
+      const saved = await saveContact(updated)
+      setContacts(prev => prev.map(c => (c.uid === saved.uid || c.id === saved.id) ? saved : c))
+      // keep selection
+      setSelected(s => s ? { ...s } : s)
+      setError(null)
+    } catch (e) {
+      setError('Save failed: ' + e.message)
+    } finally {
+      setSaving(false)
+    }
+  }, [])
+
+  const onDragOver = e => {
+    e.preventDefault()
+    if ([...e.dataTransfer.types].includes('Files')) setDragging(true)
+  }
+  const onDragLeave = e => {
+    if (!e.currentTarget.contains(e.relatedTarget)) setDragging(false)
+  }
+  const onDrop = e => {
+    e.preventDefault()
+    setDragging(false)
+  }
+
+  return (
+    <div className="app" onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
+      <Sidebar
+        stats={graph.stats}
+        categories={graph.categories}
+        filters={filters}
+        onToggleCategory={toggleCategory}
+        onCollapseChange={setCollapse}
+        search={search}
+        onSearchChange={setSearch}
+        onRelayout={async () => { try { const pos = await recomputeLayout(); setPositions(pos) } catch(e){} ; actionsRef.current?.relayout() }}
+        onFit={() => actionsRef.current?.fit()}
+        onReload={load}
+        hasData={contacts.length > 0}
+        error={error}
+        loading={loading}
+      />
+
+      <main className="main">
+        {loading && <div className="loading">Loading contacts…</div>}
+        <GraphView
+          elements={graph.elements}
+          filters={filters}
+          search={search}
+          selected={selected}
+          onSelect={onNodeSelect}
+          focus={focus}
+          actionsRef={actionsRef}
+          theme={theme}
+          positions={positions}
+          onHover={(data, pos) => setHover(data && pos ? { data, pos } : null)}
+        />
+
+        {!loading && contacts.length === 0 && (
+          <div className="empty">
+            <div className="empty-card">
+              <div className="empty-icon">🗂️</div>
+              <h2>No contacts found</h2>
+              <p>Put .vcf files in /home/dc/AI/friends and reload.</p>
+              <button className="btn primary" onClick={load}>Reload</button>
+            </div>
+          </div>
+        )}
+
+        {dragging && (
+          <div className="drop-overlay">
+            <div>⬇&nbsp; (drag disabled in server mode)</div>
+          </div>
+        )}
+
+        {contacts.length > 0 && (
+          <div className="legend">
+            <span><i className="dot person" /> person</span>
+            <span><i className="dot category" /> category</span>
+            <span className="muted">click a node for details · hover to highlight connections</span>
+          </div>
+        )}
+
+        {hover && (
+          <div className="hover-card" style={{ left: hover.pos.x + 12, top: hover.pos.y + 12 }}>
+            {hover.data.kind === 'person' && hover.data.contact && (
+              <>
+                {hover.data.photo && <img src={hover.data.photo} alt="" className="hc-photo" />}
+                <div className="hc-name">{hover.data.contact.name}{hover.data.contact.nickname ? ` (${hover.data.contact.nickname})` : ''}</div>
+                <div className="hc-sub">{[hover.data.contact.title, hover.data.contact.org].filter(Boolean).join(' · ')}</div>
+                {hover.data.contact.emails?.[0] && <div className="hc-line">{hover.data.contact.emails[0].value}</div>}
+                {hover.data.contact.phones?.[0] && <div className="hc-line">{hover.data.contact.phones[0].value}</div>}
+                {hover.data.contact.categories?.length > 0 && (
+                  <div className="hc-tags">{hover.data.contact.categories.join(', ')}</div>
+                )}
+              </>
+            )}
+            {hover.data.kind === 'category' && (
+              <>
+                <div className="hc-name"># {hover.data.name || hover.data.label}</div>
+                <div className="hc-sub">{hover.data.members?.length || 0} contacts</div>
+              </>
+            )}
+          </div>
+        )}
+
+        <DetailPanel
+          selected={selected}
+          graph={graph}
+          onClose={() => setSelected(null)}
+          onFocusPerson={focusPerson}
+          onSave={onSaveContact}
+          saving={saving}
+        />
+      </main>
+    </div>
+  )
+}

@@ -1,0 +1,208 @@
+import { useEffect, useState } from 'react'
+
+function Avatar ({ contact, size = 48 }) {
+  if (contact.photo) {
+    return <img className="avatar" src={contact.photo} style={{ width: size, height: size }} alt={contact.name} />
+  }
+  const letter = (contact.name || '?').trim().charAt(0).toUpperCase()
+  return (
+    <div className="avatar letter" style={{ width: size, height: size, fontSize: size * 0.42 }}>
+      {letter}
+    </div>
+  )
+}
+
+export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, onSave, saving }) {
+  const [draft, setDraft] = useState(null)
+  const [editing, setEditing] = useState(false)
+
+  useEffect(() => {
+    if (selected?.kind === 'person') {
+      const c = graph.contactById.get(selected.personId)
+      setDraft(c ? { ...c, categories: [...(c.categories || [])] } : null)
+      setEditing(false)
+    } else if (selected?.kind === 'category' || selected?.kind === 'subcategory' || selected?.kind === 'subsubcategory') {
+      setDraft(null)
+      setEditing(false)
+    } else {
+      setDraft(null)
+    }
+  }, [selected, graph])
+
+  if (!selected) return null
+
+  if (selected.kind === 'category' || selected.kind === 'subcategory' || selected.kind === 'subsubcategory') {
+    const cat = graph.categoryById.get(selected.id)
+    if (!cat) return null
+    const kindLabel = selected.kind === 'subcategory' ? 'subcategory' : selected.kind === 'subsubcategory' ? 'subsubcategory' : 'category'
+    return (
+      <aside className="detail">
+        <header>
+          <span className="kind">{kindLabel}</span>
+          <button className="close" onClick={onClose} title="Close">✕</button>
+        </header>
+        <div className="person-head">
+          <div className="avatar letter" style={{ width: 48, height: 48, fontSize: 18, background: cat.color, color: '#0b1d17' }}>#</div>
+          <div>
+            <h3>{cat.name}</h3>
+            <div className="sub">{cat.members.length} contact{cat.members.length === 1 ? '' : 's'}</div>
+          </div>
+        </div>
+        <div className="kv">
+          <h4>Contacts</h4>
+          {cat.members.map(m => (
+            <button className="member-btn" key={m.id || m.uid} onClick={() => onFocusPerson(m)}>
+              <Avatar contact={m} size={26} />
+              <span>
+                {m.name}
+                <div className="sub">{m.title || (m.emails && m.emails[0]?.value) || ''}</div>
+              </span>
+            </button>
+          ))}
+        </div>
+      </aside>
+    )
+  }
+
+  if (selected.kind !== 'person' || !draft) return null
+
+  const update = (field, value) => setDraft(d => ({ ...d, [field]: value }))
+
+  const addCategory = (cat) => {
+    const c = cat.trim()
+    if (!c) return
+    setDraft(d => d.categories.includes(c) ? d : { ...d, categories: [...d.categories, c] })
+  }
+  const removeCategory = (cat) => {
+    setDraft(d => ({ ...d, categories: d.categories.filter(x => x !== cat) }))
+  }
+
+  const handleSave = async () => {
+    if (onSave) await onSave(draft)
+    setEditing(false)
+  }
+
+  return (
+    <aside className="detail">
+      <header>
+        <span className="kind">person</span>
+        <button className="close" onClick={onClose} title="Close">✕</button>
+      </header>
+
+      <div className="person-head">
+        <Avatar contact={draft} size={48} />
+        <div style={{ flex: 1 }}>
+          {editing ? (
+            <input className="edit-input" value={draft.name} onChange={e => update('name', e.target.value)} placeholder="Name" />
+          ) : (
+            <h3>{draft.name || 'Unnamed'}</h3>
+          )}
+          <div className="sub">{[draft.title, draft.org].filter(Boolean).join(' · ') || 'No organization'}</div>
+        </div>
+      </div>
+
+      {!editing && (
+        <div className="btn-row" style={{ marginBottom: 12 }}>
+          <button className="btn primary" onClick={() => setEditing(true)}>Edit</button>
+        </div>
+      )}
+
+      {editing && (
+        <div className="edit-form">
+          <label>Nickname</label>
+          <input className="edit-input" value={draft.nickname || ''} onChange={e => update('nickname', e.target.value)} />
+          <label>Organization</label>
+          <input className="edit-input" value={draft.org || ''} onChange={e => update('org', e.target.value)} />
+          <label>Title</label>
+          <input className="edit-input" value={draft.title || ''} onChange={e => update('title', e.target.value)} />
+          <label>Role</label>
+          <input className="edit-input" value={draft.role || ''} onChange={e => update('role', e.target.value)} />
+          <label>Email</label>
+          <input className="edit-input" value={(draft.emails && draft.emails[0]?.value) || ''} onChange={e => {
+            const v = e.target.value
+            setDraft(d => ({ ...d, emails: v ? [{ type: 'home', value: v }] : [] }))
+          }} />
+          <label>Phone</label>
+          <input className="edit-input" value={(draft.phones && draft.phones[0]?.value) || ''} onChange={e => {
+            const v = e.target.value
+            setDraft(d => ({ ...d, phones: v ? [{ type: 'cell', value: v }] : [] }))
+          }} />
+          <label>Birthday</label>
+          <input className="edit-input" value={draft.bday || ''} onChange={e => update('bday', e.target.value)} />
+          <label>URL</label>
+          <input className="edit-input" value={draft.url || ''} onChange={e => update('url', e.target.value)} />
+          <label>Note</label>
+          <textarea className="edit-input" rows={3} value={draft.note || ''} onChange={e => update('note', e.target.value)} />
+          <label>Categories</label>
+          <div className="chip-row">
+            {(draft.categories || []).map(t => (
+              <span key={t} className="chip editable">
+                {t}
+                <button onClick={() => removeCategory(t)}>✕</button>
+              </span>
+            ))}
+          </div>
+          <div className="add-cat">
+            <input className="edit-input" placeholder="Add category…" onKeyDown={e => {
+              if (e.key === 'Enter') { addCategory(e.target.value); e.target.value = '' }
+            }} />
+          </div>
+          <div className="btn-row" style={{ marginTop: 12 }}>
+            <button className="btn primary" onClick={handleSave} disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
+            <button className="btn" onClick={() => { setDraft(graph.contactById.get(selected.personId)); setEditing(false) }}>Cancel</button>
+          </div>
+        </div>
+      )}
+
+      {!editing && (
+        <div>
+          {draft.phones?.length > 0 && (
+            <div className="kv">
+              <h4>Phones</h4>
+              {draft.phones.map((p, i) => (
+                <div className="line" key={i}><span className="tagtype">{p.type}</span><span>{p.value}</span></div>
+              ))}
+            </div>
+          )}
+          {draft.emails?.length > 0 && (
+            <div className="kv">
+              <h4>Emails</h4>
+              {draft.emails.map((e, i) => (
+                <div className="line" key={i}><span className="tagtype">{e.type}</span><span>{e.value}</span></div>
+              ))}
+            </div>
+          )}
+          {draft.addresses?.length > 0 && (
+            <div className="kv">
+              <h4>Addresses</h4>
+              {draft.addresses.map((a, i) => (
+                <div className="line" key={i}><span className="tagtype">{a.type}</span><span>{a.value}</span></div>
+              ))}
+            </div>
+          )}
+          {(draft.url || draft.bday || draft.anniversary) && (
+            <div className="kv">
+              {draft.url && <div className="line"><span className="tagtype">URL</span><span>{draft.url}</span></div>}
+              {draft.bday && <div className="line"><span className="tagtype">Birthday</span><span>{draft.bday}</span></div>}
+              {draft.anniversary && <div className="line"><span className="tagtype">Anniversary</span><span>{draft.anniversary}</span></div>}
+            </div>
+          )}
+          {draft.note && (
+            <div className="kv">
+              <h4>Note</h4>
+              <div className="note">{draft.note}</div>
+            </div>
+          )}
+          {draft.categories?.length > 0 && (
+            <div className="kv">
+              <h4>Categories</h4>
+              <div className="chip-row">
+                {draft.categories.map(t => <span className="chip" key={t}>{t}</span>)}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </aside>
+  )
+}
