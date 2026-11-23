@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { fetchContact } from '../lib/api.js'
 
 function Avatar ({ contact, size = 48 }) {
   if (contact.photo) {
@@ -17,16 +18,23 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
   const [editing, setEditing] = useState(false)
 
   useEffect(() => {
+    let cancelled = false
     if (selected?.kind === 'person') {
       const c = graph.contactById.get(selected.personId)
       setDraft(c ? { ...c, categories: [...(c.categories || [])] } : null)
       setEditing(false)
+      // fetch full contact details (D3: compact graph may not have all fields)
+      fetchContact(selected.personId).then(full => {
+        if (cancelled) return
+        setDraft(prev => ({ ...(prev || {}), ...full, categories: [...(full.categories || [])] }))
+      }).catch(() => {})
     } else if (selected?.kind === 'category' || selected?.kind === 'subcategory' || selected?.kind === 'subsubcategory') {
       setDraft(null)
       setEditing(false)
     } else {
       setDraft(null)
     }
+    return () => { cancelled = true }
   }, [selected, graph])
 
   if (!selected) return null

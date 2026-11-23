@@ -1,7 +1,12 @@
 const BASE = ''
 
-export async function fetchContacts() {
-  const r = await fetch(`${BASE}/api/contacts`)
+export async function fetchContacts({ compact = false, offset = 0, limit } = {}) {
+  const params = new URLSearchParams()
+  if (compact) params.set('compact', '1')
+  if (offset) params.set('offset', String(offset))
+  if (limit) params.set('limit', String(limit))
+  const qs = params.toString()
+  const r = await fetch(`${BASE}/api/contacts${qs ? `?${qs}` : ''}`)
   if (!r.ok) throw new Error('HTTP ' + r.status)
   return r.json()
 }

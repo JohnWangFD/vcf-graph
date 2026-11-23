@@ -20,6 +20,18 @@ pub struct Email { pub r#type: String, pub value: String }
 pub struct Address { pub r#type: String, pub value: String }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CompactContact {
+    pub id: String,
+    pub uid: String,
+    pub name: String,
+    pub nickname: String,
+    pub org: String,
+    pub title: String,
+    pub categories: Vec<String>,
+    pub photo_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Contact {
     pub id: String,
     pub uid: String,
@@ -468,10 +480,10 @@ fn compute_layout(db: &HashMap<String, Contact>) -> HashMap<String, Position> {
         let positions = layout::barnes_hut_layout(
             cn,
             &connected_edges,
-            120,    // iterations
-            4500.0, // repulsion
-            0.06,   // attraction
-            45.0,   // ideal length
+            140,    // iterations
+            4200.0, // repulsion
+            0.07,   // attraction
+            30.0,   // ideal length
             0.8,    // theta
         );
         for (new_i, &old_i) in connected_indices.iter().enumerate() {
@@ -495,10 +507,10 @@ fn compute_layout(db: &HashMap<String, Contact>) -> HashMap<String, Position> {
         if !min_x.is_finite() {
             min_x = 0.0; max_x = 0.0; min_y = 0.0; max_y = 0.0;
         }
-        let gap = 45.0;
+        let gap = 30.0;
         let cols = ((isolated_indices.len() as f64).sqrt().ceil() as usize).max(1);
         let grid_w = (cols as f64 - 1.0).max(0.0) * gap;
-        let margin = 500.0;
+        let margin = 250.0;
         let main_w = (max_x - min_x).max(0.0);
         let start_x = min_x + (main_w - grid_w) / 2.0;
         let start_y = max_y + margin;
@@ -554,6 +566,30 @@ fn build_graph(db: &HashMap<String, Contact>) -> GraphData {
         });
     }
     GraphData { nodes, edges }
+}
+
+fn to_compact(c: &Contact) -> CompactContact {
+    CompactContact {
+        id: c.id.clone(),
+        uid: c.uid.clone(),
+        name: c.name.clone(),
+        nickname: c.nickname.clone(),
+        org: c.org.clone(),
+        title: c.title.clone(),
+        categories: c.categories.clone(),
+        photo_url: if c.photo_b64.is_some() { Some(format!("/api/photo/{}", c.uid)) } else { None },
+    }
+}
+
+fn parse_query_param(query: &Option<String>, key: &str) -> Option<String> {
+    let q = query.as_deref()?;
+    for part in q.split('&') {
+        let mut kv = part.splitn(2, '=');
+        let k = kv.next().unwrap_or("");
+        let v = kv.next().unwrap_or("");
+        if k == key { return Some(urldecode(v)); }
+    }
+    None
 }
 
 fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response<Body> {
@@ -656,11 +692,25 @@ async fn handle(req: Request<Body>, db: Db) -> Result<Response<Body>, hyper::Err
         return Ok(json_response(StatusCode::OK, &g));
     }
 
-    // GET /api/contacts
+    // GET /api/contacts?compact=1&offset=0&limit=1000
     if method == Method::GET && path == "/api/contacts" {
+        let compact = parse_query_param(&query, "compact").as_deref() == Some("1");
+        let offset = parse_query_param(&query, "offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        let limit = parse_query_param(&query, "limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
         let db = db.lock().unwrap();
-        let list: Vec<&Contact> = db.values().collect();
-        return Ok(json_response(StatusCode::OK, &list));
+        if compact {
+            let mut list: Vec<CompactContact> = db.values().map(to_compact).collect();
+            list.sort_by(|a, b| a.name.cmp(&b.name));
+            let end = (offset + limit).min(list.len());
+            let slice = if offset < list.len() { list[offset..end].to_vec() } else { Vec::new() };
+            return Ok(json_response(StatusCode::OK, &slice));
+        } else {
+            let mut list: Vec<Contact> = db.values().cloned().collect();
+            list.sort_by(|a, b| a.name.cmp(&b.name));
+            let end = (offset + limit).min(list.len());
+            let slice = if offset < list.len() { list[offset..end].to_vec() } else { Vec::new() };
+            return Ok(json_response(StatusCode::OK, &slice));
+        }
     }
 
     // GET /api/reload  (re-scan the folder)

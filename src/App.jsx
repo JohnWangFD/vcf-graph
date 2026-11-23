@@ -39,18 +39,38 @@ export default function App () {
   }, [theme])
   const actionsRef = useRef(null)
   const focusNonce = useRef(0)
+  const loadIdRef = useRef(0)
 
   const load = useCallback(async () => {
+    const myId = ++loadIdRef.current
     setLoading(true)
     try {
-      const [data, pos] = await Promise.all([reloadContacts(), fetchLayout()])
-      setContacts(data)
+      await reloadContacts()
+      if (myId !== loadIdRef.current) return
+      const posPromise = fetchLayout()
+      const chunkSize = 2000
+      let offset = 0
+      let all = []
+      // D3: chunked loading for large datasets
+      while (true) {
+        if (myId !== loadIdRef.current) return
+        const chunk = await fetchContacts({ compact: true, offset, limit: chunkSize })
+        if (myId !== loadIdRef.current) return
+        if (!Array.isArray(chunk) || chunk.length === 0) break
+        all = all.concat(chunk)
+        setContacts([...all])
+        if (chunk.length < chunkSize) break
+        offset += chunkSize
+        if (offset > 200000) break // safety guard
+      }
+      const pos = await posPromise
+      if (myId !== loadIdRef.current) return
       setPositions(pos)
       setError(null)
     } catch (e) {
-      setError('Failed to load contacts: ' + e.message)
+      if (myId === loadIdRef.current) setError('Failed to load contacts: ' + e.message)
     } finally {
-      setLoading(false)
+      if (myId === loadIdRef.current) setLoading(false)
     }
   }, [])
 

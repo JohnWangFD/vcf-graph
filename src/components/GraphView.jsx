@@ -1,26 +1,43 @@
 import { useEffect, useRef } from 'react'
-import Graph from 'graphology'
-import Sigma from 'sigma'
-import { sdfCircle, sdfSquare, layerFill } from 'sigma/rendering'
 
 function nodeSize(kind) {
-  if (kind === 'category') return 22
-  if (kind === 'subcategory') return 17
-  if (kind === 'subsubcategory') return 13
-  return 10
+  if (kind === 'category') return 44
+  if (kind === 'subcategory') return 34
+  if (kind === 'subsubcategory') return 26
+  return 20
 }
-
 function isCategoryKind(kind) {
   return kind === 'category' || kind === 'subcategory' || kind === 'subsubcategory'
+}
+function hexToRgba(hex, a = 1) {
+  if (!hex) return [0.6,0.6,0.6,a]
+  if (hex.startsWith('#')) {
+    const h = hex.slice(1)
+    const full = h.length === 3 ? h.split('').map(c=>c+c).join('') : h
+    const n = parseInt(full, 16)
+    return [((n>>16)&255)/255, ((n>>8)&255)/255, (n&255)/255, a]
+  }
+  // hsl() basic parse
+  const m = hex.match(/hsla?\((\d+),\s*([\d.]+)%?,\s*([\d.]+)%?/)
+  if (m) {
+    const h = (+m[1])/360, s=(+m[2])/100, l=(+m[3])/100
+    const q = l < 0.5 ? l*(1+s) : l+s-l*s
+    const p = 2*l-q
+    const f = t => { t=(t+1)%1; if(t<1/6) return p+(q-p)*6*t; if(t<1/2) return q; if(t<2/3) return p+(q-p)*(2/3-t)*6; return p }
+    return [f(h+1/3), f(h), f(h-1/3), a]
+  }
+  return [0.6,0.6,0.6,a]
 }
 
 function buildSpatialIndex(graph, cellSize = 120) {
   const cells = new Map()
-  const ids = []
-  if (!graph) return { cells, cellSize, ids }
-  graph.forEachNode((id, attr) => {
-    if (attr.hidden) return
-    ids.push(id)
+  if (!graph) return { cells, cellSize }
+  const iterate = (fn) => {
+    if (graph.forEachNode) return graph.forEachNode(fn)
+    if (graph.nodes && graph.nodes.forEach) return graph.nodes.forEach((attr, id) => fn(id, attr))
+  }
+  iterate((id, attr) => {
+    if (!attr || attr.hidden) return
     const cx = Math.floor(attr.x / cellSize)
     const cy = Math.floor(attr.y / cellSize)
     const key = cx + ',' + cy
@@ -28,606 +45,559 @@ function buildSpatialIndex(graph, cellSize = 120) {
     if (!arr) { arr = []; cells.set(key, arr) }
     arr.push(id)
   })
-  return { cells, cellSize, ids }
+  return { cells, cellSize }
 }
-
 function querySpatialIndex(index, bbox) {
   if (!index) return []
   const { cells, cellSize } = index
-  const minX = Math.floor(bbox.x0 / cellSize)
-  const maxX = Math.floor(bbox.x1 / cellSize)
-  const minY = Math.floor(bbox.y0 / cellSize)
-  const maxY = Math.floor(bbox.y1 / cellSize)
+  const minX = Math.floor(bbox.x0 / cellSize), maxX = Math.floor(bbox.x1 / cellSize)
+  const minY = Math.floor(bbox.y0 / cellSize), maxY = Math.floor(bbox.y1 / cellSize)
   const out = []
-  for (let x = minX; x <= maxX; x++) {
-    for (let y = minY; y <= maxY; y++) {
-      const arr = cells.get(x + ',' + y)
-      if (arr) for (let i = 0; i < arr.length; i++) out.push(arr[i])
-    }
+  for (let x = minX; x <= maxX; x++) for (let y = minY; y <= maxY; y++) {
+    const arr = cells.get(x + ',' + y)
+    if (arr) for (const id of arr) out.push(id)
   }
   return out
+}
+
+function resolveCollisions(g, iterations = 3) {
+  if (!g || !g.nodes) return
+  const ids = Array.from(g.nodes.keys())
+  for (let it = 0; it < iterations; it++) {
+    const idx = buildSpatialIndex(g, 80)
+    for (const id of ids) {
+      const a = g.nodes.get(id); if (!a) continue
+      const rA = (a.size || 20) * 1.3
+      const span = rA + 80
+      const bbox = { x0: a.x - span, x1: a.x + span, y0: a.y - span, y1: a.y + span }
+      const near = querySpatialIndex(idx, bbox)
+      for (const other of near) {
+        if (other === id) continue
+        const b = g.nodes.get(other); if (!b) continue
+        const rB = (b.size || 20) * 1.3
+        let dx = a.x - b.x, dy = a.y - b.y
+        let dist = Math.hypot(dx, dy)
+        const minDist = rA + rB + 6
+        if (dist < minDist) {
+          if (dist < 0.001) { dx = (Math.random()-0.5); dy = (Math.random()-0.5); dist = Math.hypot(dx,dy) || 1 }
+          const push = (minDist - dist) / dist * 0.5
+          a.x += dx * push; a.y += dy * push
+          b.x -= dx * push; b.y -= dy * push
+        }
+      }
+    }
+  }
+}
+
+function createProgram(gl, vs, fs) {
+  const compile = (type, src) => {
+    const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s)
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s))
+    return s
+  }
+  const p = gl.createProgram()
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, vs))
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs))
+  gl.linkProgram(p)
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p))
+  return p
 }
 
 export default function GraphView({
   elements, nodes, edges, positions, filters, search, selected,
   onSelect, focus, actionsRef, onHover, theme = 'dark'
 }) {
-  const boxRef = useRef(null)
+  const wrapRef = useRef(null)
+  const canvasRef = useRef(null)
   const overlayRef = useRef(null)
-  const sigmaRef = useRef(null)
+  const glRef = useRef(null)
+  const progRef = useRef(null)
+  const edgeProgRef = useRef(null)
   const graphRef = useRef(null)
-  const imageCacheRef = useRef(new Map())
+  const cameraRef = useRef({ x: 0, y: 0, ratio: 1 })
+  const stateRef = useRef({ hovered: null, selected: null, selectedNeighbors: new Set(), hoveredNeighbors: new Set() })
   const spatialRef = useRef(null)
-  const onSelectRef = useRef(onSelect)
-  onSelectRef.current = onSelect
-  const onHoverRef = useRef(onHover)
-  onHoverRef.current = onHover
+  const imageCacheRef = useRef(new Map())
+  const rafRef = useRef(0)
+  const dragRef = useRef(null)
+  const scheduleRef = useRef(null)
 
-  const selectedRef = useRef(selected)
-  selectedRef.current = selected
-  const searchRef = useRef(search)
-  searchRef.current = search
-  const filtersRef = useRef(filters)
-  filtersRef.current = filters
-  const hoverRef = useRef(null)
-  const draggedRef = useRef(null)
-  const isDraggingRef = useRef(false)
+  const onSelectRef = useRef(onSelect); onSelectRef.current = onSelect
+  const onHoverRef = useRef(onHover); onHoverRef.current = onHover
+  const selectedRef = useRef(selected); selectedRef.current = selected
+  const searchRef = useRef(search); searchRef.current = search
+  const filtersRef = useRef(filters); filtersRef.current = filters
 
-  // Build source arrays from either nodes/edges or elements
+  // build graph data
   const source = useRef({ nodes: [], edges: [] })
-  if (nodes && edges) {
-    source.current = { nodes, edges }
-  } else if (elements) {
-    const ns = []
-    const es = []
-    for (const el of elements) {
-      const d = el.data
-      if (!d) continue
-      if (d.source && d.target) es.push(d)
-      else ns.push(d)
-    }
+  if (nodes && edges) source.current = { nodes, edges }
+  else if (elements) {
+    const ns=[], es=[]
+    for (const el of elements) { const d=el.data; if(!d) continue; if(d.source&&d.target) es.push(d); else ns.push(d) }
     source.current = { nodes: ns, edges: es }
   }
 
-  // Create/recreate sigma when data/theme changes
   useEffect(() => {
-    const container = boxRef.current
-    const srcNodes = source.current.nodes
-    const srcEdges = source.current.edges
-    if (!container || !srcNodes.length) return
+    const wrap = wrapRef.current, canvas = canvasRef.current, overlay = overlayRef.current
+    if (!wrap || !canvas) return
+    const srcNodes = source.current.nodes, srcEdges = source.current.edges
+    if (!srcNodes.length) return
 
-    // Destroy previous
-    if (sigmaRef.current) {
-      try { sigmaRef.current.kill() } catch {}
-      sigmaRef.current = null
-      graphRef.current = null
-    }
+    const gl = canvas.getContext('webgl', { antialias: true, alpha: false, preserveDrawingBuffer: false })
+    if (!gl) { console.error('WebGL not available'); return }
+    glRef.current = gl
 
-    const dark = theme === 'dark'
-    const labelColor = dark ? '#c9d5e1' : '#243041'
-    const dimColor = dark ? '#2a3442' : '#d7dee7'
-    const edgeDefault = dark ? 'rgba(120,150,170,0.25)' : 'rgba(80,100,120,0.2)'
-
-    const g = new Graph({ multi: false, type: 'undirected' })
+    // Build internal graph
+    const g = { nodes: new Map(), edges: [] }
     const pos = positions || {}
-
     for (const n of srcNodes) {
       const p = pos[n.id]
-      const x = p ? p.x : (Math.random() - 0.5) * 1000
-      const y = p ? p.y : (Math.random() - 0.5) * 1000
-      g.addNode(n.id, {
-        x, y,
+      g.nodes.set(n.id, {
+        ...n,
+        x: p ? p.x : (Math.random()-0.5)*1000,
+        y: p ? p.y : (Math.random()-0.5)*1000,
         size: nodeSize(n.kind),
-        color: n.color || '#888',
-        label: n.label || n.name || n.id,
-        kind: n.kind,
-        level: n.level || 0,
-        name: n.name || n.label || '',
-        tags: n.tags || [],
-        members: n.members || [],
-        contact: n.contact || null,
-        photo: n.photo || null,
-        standalone: !!n.standalone,
-        parent: n.parent || null,
-        hidden: false,
-        zIndex: 0,
-        shape: isCategoryKind(n.kind) ? 'circle' : 'square'
       })
     }
-
     for (const e of srcEdges) {
-      if (!g.hasNode(e.source) || !g.hasNode(e.target)) continue
-      const id = e.id || `e:${e.source}:${e.target}`
-      if (g.hasEdge(id)) continue
-      try {
-        g.addEdgeWithKey(id, e.source, e.target, {
-          kind: e.kind || 'member',
-          color: e.color || edgeDefault,
-          size: e.kind === 'hierarchy' ? 1.2 : 0.8,
-          hidden: false
-        })
-      } catch {}
+      if (g.nodes.has(e.source) && g.nodes.has(e.target)) g.edges.push(e)
     }
-
     graphRef.current = g
+    resolveCollisions(g, 4)
     spatialRef.current = buildSpatialIndex(g)
 
-    const state = {
-      hovered: null,
-      hoveredNeighbors: new Set(),
-      selected: selectedRef.current?.id || null,
-      selectedNeighbors: new Set()
+    // programs
+    const vs = `
+      attribute vec2 a_pos;
+      attribute float a_size;
+      attribute vec4 a_color;
+      attribute float a_shape; // 0 circle, 1 square
+      uniform vec2 u_res;
+      uniform vec2 u_cam;
+      uniform float u_ratio;
+      varying vec4 v_color;
+      varying float v_shape;
+      void main() {
+        vec2 p = (a_pos - u_cam) / u_ratio;
+        vec2 clip = vec2(p.x / u_res.x, -p.y / u_res.y);
+        gl_Position = vec4(clip, 0.0, 1.0);
+        gl_PointSize = max(2.0, a_size / u_ratio);
+        v_color = a_color;
+        v_shape = a_shape;
+      }`
+    const fs = `
+      precision mediump float;
+      varying vec4 v_color;
+      varying float v_shape;
+      void main() {
+        vec2 c = gl_PointCoord * 2.0 - 1.0;
+        if (v_shape > 0.5) {
+          // square
+          if (abs(c.x) > 1.0 || abs(c.y) > 1.0) discard;
+        } else {
+          if (dot(c,c) > 1.0) discard;
+        }
+        gl_FragColor = v_color;
+      }`
+    const evs = `
+      attribute vec2 a_pos;
+      attribute vec4 a_color;
+      uniform vec2 u_res;
+      uniform vec2 u_cam;
+      uniform float u_ratio;
+      varying vec4 v_color;
+      void main() {
+        vec2 p = (a_pos - u_cam) / u_ratio;
+        vec2 clip = vec2(p.x / u_res.x, -p.y / u_res.y);
+        gl_Position = vec4(clip, 0.0, 1.0);
+        v_color = a_color;
+      }`
+    const efs = `
+      precision mediump float;
+      varying vec4 v_color;
+      void main() { gl_FragColor = v_color; }`
+    const prog = createProgram(gl, vs, fs)
+    const edgeProg = createProgram(gl, evs, efs)
+    progRef.current = prog; edgeProgRef.current = edgeProg
+
+    const a = {
+      pos: gl.getAttribLocation(prog,'a_pos'),
+      size: gl.getAttribLocation(prog,'a_size'),
+      color: gl.getAttribLocation(prog,'a_color'),
+      shape: gl.getAttribLocation(prog,'a_shape'),
+      res: gl.getUniformLocation(prog,'u_res'),
+      cam: gl.getUniformLocation(prog,'u_cam'),
+      ratio: gl.getUniformLocation(prog,'u_ratio'),
+    }
+    const ea = {
+      pos: gl.getAttribLocation(edgeProg,'a_pos'),
+      color: gl.getAttribLocation(edgeProg,'a_color'),
+      res: gl.getUniformLocation(edgeProg,'u_res'),
+      cam: gl.getUniformLocation(edgeProg,'u_cam'),
+      ratio: gl.getUniformLocation(edgeProg,'u_ratio'),
     }
 
-    const computeNeighbors = (id) => {
-      const s = new Set()
-      if (!id || !g.hasNode(id)) return s
-      s.add(id)
-      g.forEachNeighbor(id, (nb) => s.add(nb))
+    const nodeBuf = gl.createBuffer()
+    const edgeBuf = gl.createBuffer()
+
+    const state = stateRef.current
+    const cam = cameraRef.current
+
+    let lastW = 0, lastH = 0
+    function resize() {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2)
+      const w = wrap.clientWidth, h = wrap.clientHeight
+      const cw = Math.floor(w*dpr), ch = Math.floor(h*dpr)
+      if (cw === lastW && ch === lastH) return
+      lastW = cw; lastH = ch
+      canvas.width = cw; canvas.height = ch
+      canvas.style.width = w+'px'; canvas.style.height = h+'px'
+      if (overlay) { overlay.width = cw; overlay.height = ch; overlay.style.width=w+'px'; overlay.style.height=h+'px' }
+      gl.viewport(0,0,cw,ch)
+    }
+
+    function getVisibleBbox() {
+      const w = canvas.width/2, h = canvas.height/2
+      const r = cam.ratio
+      return { x0: cam.x - w*r - 100, x1: cam.x + w*r + 100, y0: cam.y - h*r - 100, y1: cam.y + h*r + 100 }
+    }
+
+    function nodeVisible(id, attr) {
+      const f = filtersRef.current || {}
+      const hiddenCats = new Set(f.hiddenCategories || [])
+      const collapse = !!f.collapseCategories
+      if (isCategoryKind(attr.kind)) {
+        let cur = id
+        while (cur && g.nodes.has(cur)) { if (hiddenCats.has(cur)) return false; cur = g.nodes.get(cur).parent }
+        return true
+      }
+      const tags = attr.tags || []
+      const tagHidden = tags.some(t => { let cur=t; while(cur && g.nodes.has(cur)){ if(hiddenCats.has(cur)) return true; cur=g.nodes.get(cur).parent } return false })
+      if (tagHidden) return false
+      if (collapse && tags.length) return false
+      return true
+    }
+
+    function neighborsOf(id) {
+      const s = new Set([id])
+      for (const e of g.edges) { if (e.source===id) s.add(e.target); if (e.target===id) s.add(e.source) }
       return s
     }
-    state.selectedNeighbors = computeNeighbors(state.selected)
 
-    const rr = { current: null }
-    const renderer = new Sigma(g, container, {
-      primitives: {
-        nodes: {
-          shapes: [sdfCircle(), sdfSquare()],
-          layers: [layerFill()]
-        }
-      },
-      renderLabels: true,
-      renderEdgeLabels: false,
-      labelDensity: 0.07,
-      labelGridCellSize: 60,
-      labelRenderedSizeThreshold: 6,
-      zIndex: true,
-      defaultNodeColor: '#888',
-      defaultEdgeColor: edgeDefault,
-      labelColor: { color: labelColor },
-      edgeLabelColor: { color: labelColor },
-      minCameraRatio: 0.02,
-      maxCameraRatio: 10,
-      nodeReducer: (node, data) => {
-        const res = { ...data }
-        const sel = state.selected
-        const hov = state.hovered
-        const q = String(searchRef.current || '').trim().toLowerCase()
-        const f = filtersRef.current || {}
-        const hiddenCats = new Set(f.hiddenCategories || [])
-        const collapse = !!f.collapseCategories
+    function computeState() {
+      state.selectedNeighbors = state.selected ? neighborsOf(state.selected) : new Set()
+      state.hoveredNeighbors = state.hovered ? neighborsOf(state.hovered) : new Set()
+    }
 
-        let visible = true
-        if (isCategoryKind(res.kind)) {
-          let cur = node
-          while (cur && g.hasNode(cur)) {
-            if (hiddenCats.has(cur)) { visible = false; break }
-            cur = g.getNodeAttribute(cur, 'parent')
-          }
-        } else {
-          const tags = res.tags || []
-          const tagHidden = tags.some(t => {
-            let cur = t
-            while (cur && g.hasNode(cur)) {
-              if (hiddenCats.has(cur)) return true
-              cur = g.getNodeAttribute(cur, 'parent')
-            }
-            return false
-          })
-          if (tagHidden) visible = false
-          if (visible && collapse && tags.length) visible = false
-        }
-        if (!visible) {
-          res.hidden = true
-          return res
-        }
-        res.hidden = false
+    function draw() {
+      rafRef.current = 0
+      resize()
+      const dark = theme === 'dark'
+      gl.clearColor(dark?0.055:0.96, dark?0.078:0.97, dark?0.106:0.98, 1)
+      gl.clear(gl.COLOR_BUFFER_BIT)
+      gl.enable(gl.BLEND)
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
 
-        let dimBySearch = false
+      const q = String(searchRef.current || '').trim().toLowerCase()
+      const focusId = state.hovered || state.selected
+      const focusNeighbors = state.hovered ? state.hoveredNeighbors : state.selectedNeighbors
+      const bbox = getVisibleBbox()
+      const idx = spatialRef.current
+      const candidates = idx ? querySpatialIndex(idx, bbox) : Array.from(g.nodes.keys())
+      if (state.selected && !candidates.includes(state.selected)) candidates.push(state.selected)
+      if (state.hovered && !candidates.includes(state.hovered)) candidates.push(state.hovered)
+
+      // edges
+      const edgeData = []
+      for (const e of g.edges) {
+        const aN = g.nodes.get(e.source), bN = g.nodes.get(e.target)
+        if (!aN || !bN) continue
+        if (!nodeVisible(e.source,aN) || !nodeVisible(e.target,bN)) continue
+        if (cam.ratio > 1.8 && e.kind !== 'hierarchy' && !focusId) continue
+        let alpha = 0.25
+        let color = [0.5,0.6,0.7,alpha]
+        if (focusId) {
+          const inFocus = focusNeighbors.has(e.source) && focusNeighbors.has(e.target) && (e.source===focusId || e.target===focusId)
+          if (!inFocus) continue
+          color = state.hovered ? hexToRgba('#ffd166',0.9) : hexToRgba('#7fb3ff',0.9)
+        }
+        edgeData.push(aN.x,aN.y,...color, bN.x,bN.y,...color)
+      }
+      gl.useProgram(edgeProg)
+      gl.uniform2f(ea.res, canvas.width/2, canvas.height/2)
+      gl.uniform2f(ea.cam, cam.x, cam.y)
+      gl.uniform1f(ea.ratio, cam.ratio)
+      gl.bindBuffer(gl.ARRAY_BUFFER, edgeBuf)
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(edgeData), gl.DYNAMIC_DRAW)
+      const esize = 6*4
+      gl.enableVertexAttribArray(ea.pos); gl.vertexAttribPointer(ea.pos,2,gl.FLOAT,false,esize,0)
+      gl.enableVertexAttribArray(ea.color); gl.vertexAttribPointer(ea.color,4,gl.FLOAT,false,esize,2*4)
+      gl.drawArrays(gl.LINES, 0, edgeData.length/6)
+
+      // nodes
+      const nodeData = []
+      for (const id of candidates) {
+        const attr = g.nodes.get(id); if (!attr) continue
+        if (!nodeVisible(id, attr)) continue
+        let color = hexToRgba(attr.color || '#888', 1)
+        let size = attr.size || 8
+        let labelVisible = true
         let matchSearch = false
         if (q) {
-          const contact = res.contact
-          const hay = (res.kind === 'person'
-            ? `${res.label || ''} ${res.org || contact?.org || ''} ${res.title || contact?.title || ''} ${res.nickname || contact?.nickname || ''} ${(res.categories || contact?.categories || []).join(' ')}`
-            : `${res.name || res.label || ''} ${node}`
-          ).toLowerCase()
+          const hay = (attr.kind==='person' ? `${attr.label||''} ${attr.org||''} ${attr.title||''} ${attr.nickname||''} ${(attr.categories||[]).join(' ')}` : `${attr.name||attr.label||''} ${id}`).toLowerCase()
           matchSearch = hay.includes(q)
-          if (!matchSearch) dimBySearch = true
+          if (!matchSearch && focusId && !focusNeighbors.has(id)) { color = hexToRgba(dark?'#2a3442':'#d7dee7',0.8); labelVisible=false }
+          if (!matchSearch && !focusId) { color = hexToRgba(dark?'#2a3442':'#d7dee7',0.8); labelVisible=false }
+        } else if (focusId && !focusNeighbors.has(id)) {
+          color = hexToRgba(dark?'#2a3442':'#d7dee7',0.8); labelVisible=false
         }
-
-        let dimByFocus = false
-        const focusId = hov || sel
-        const focusNeighbors = hov ? state.hoveredNeighbors : state.selectedNeighbors
-        if (focusId && !focusNeighbors.has(node)) dimByFocus = true
-
-        if (dimBySearch || dimByFocus) {
-          res.color = dimColor
-          res.label = ''
-          res.zIndex = 0
-        }
-
-        // I3 LOD: at far zoom, hide non-focused person nodes for 100K readability
-        const camRatio = rr.current ? rr.current.getCamera().ratio : 1
-        if (camRatio > 2.3 && res.kind === 'person' && !matchSearch) {
-          const focusId = hov || sel
-          const focusNeighbors = hov ? state.hoveredNeighbors : state.selectedNeighbors
-          if (!focusId || !focusNeighbors.has(node)) {
-            res.hidden = true
-            return res
-          }
-        }
-        if (camRatio > 1.4) {
-          res.label = ''
-        }
-
-        if (matchSearch) {
-          res.color = '#7dd87d'
-          res.zIndex = 2
-        }
-
-        if (hov && node === hov) {
-          res.highlighted = true
-          res.zIndex = 3
-          res.size = (data.size || 5) * 1.3
-        }
-
-        if (sel && node === sel) {
-          res.highlighted = true
-          res.color = '#ffd166'
-          res.zIndex = 4
-          res.size = (data.size || 5) * 1.35
-          if (isCategoryKind(res.kind)) {
-            res.label = data.label
-            res.forceLabel = true
-          }
-        }
-
-        return res
-      },
-      edgeReducer: (edge, data) => {
-        const res = { ...data }
-        const r = rr.current
-        if (!r) return res
-        const gph = r.getGraph()
-        const src = gph.source(edge)
-        const tgt = gph.target(edge)
-        const srcAttr = gph.getNodeAttributes(src)
-        const tgtAttr = gph.getNodeAttributes(tgt)
-
-        const f = filtersRef.current || {}
-        const hiddenCats = new Set(f.hiddenCategories || [])
-        const collapse = !!f.collapseCategories
-        const nodeVisible = (id, attr) => {
-          if (isCategoryKind(attr.kind)) {
-            let cur = id
-            while (cur && gph.hasNode(cur)) {
-              if (hiddenCats.has(cur)) return false
-              cur = gph.getNodeAttribute(cur, 'parent')
-            }
-            return true
-          }
-          const tags = attr.tags || []
-          const tagHidden = tags.some(t => {
-            let cur = t
-            while (cur && gph.hasNode(cur)) {
-              if (hiddenCats.has(cur)) return true
-              cur = gph.getNodeAttribute(cur, 'parent')
-            }
-            return false
-          })
-          if (tagHidden) return false
-          if (collapse && tags.length) return false
-          return true
-        }
-        if (!nodeVisible(src, srcAttr) || !nodeVisible(tgt, tgtAttr)) {
-          res.hidden = true
-          return res
-        }
-
-        const focusId = state.hovered || state.selected
-        const focusNeighbors = state.hovered ? state.hoveredNeighbors : state.selectedNeighbors
-        if (focusId) {
-          const inFocus = focusNeighbors.has(src) && focusNeighbors.has(tgt) && (src === focusId || tgt === focusId)
-          if (!inFocus) {
-            res.hidden = true
-            return res
-          }
-          res.color = state.hovered ? '#ffd166' : '#7fb3ff'
-          res.size = (data.size || 1) * 1.6
-        } else {
-          res.hidden = false
-          const ratio = r.getCamera().ratio
-          if (ratio > 1.8 && data.kind !== 'hierarchy') res.hidden = true
-        }
-        return res
+        if (cam.ratio > 2.3 && attr.kind==='person' && !matchSearch && !(focusId && focusNeighbors.has(id))) continue
+        if (cam.ratio > 1.4) labelVisible = false
+        if (matchSearch) { color = hexToRgba('#7dd87d',1) }
+        if (id === state.hovered) { size *= 1.3; }
+        if (id === state.selected) { color = hexToRgba('#ffd166',1); size *= 1.35 }
+        const shape = isCategoryKind(attr.kind) ? 0 : 1
+        nodeData.push(attr.x, attr.y, size*2.2, ...color, shape)
       }
-    })
+      gl.useProgram(prog)
+      gl.uniform2f(a.res, canvas.width/2, canvas.height/2)
+      gl.uniform2f(a.cam, cam.x, cam.y)
+      gl.uniform1f(a.ratio, cam.ratio)
+      gl.bindBuffer(gl.ARRAY_BUFFER, nodeBuf)
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(nodeData), gl.DYNAMIC_DRAW)
+      const nsize = 8*4
+      gl.enableVertexAttribArray(a.pos); gl.vertexAttribPointer(a.pos,2,gl.FLOAT,false,nsize,0)
+      gl.enableVertexAttribArray(a.size); gl.vertexAttribPointer(a.size,1,gl.FLOAT,false,nsize,2*4)
+      gl.enableVertexAttribArray(a.color); gl.vertexAttribPointer(a.color,4,gl.FLOAT,false,nsize,3*4)
+      gl.enableVertexAttribArray(a.shape); gl.vertexAttribPointer(a.shape,1,gl.FLOAT,false,nsize,7*4)
+      gl.drawArrays(gl.POINTS, 0, nodeData.length/8)
 
-    rr.current = renderer
-    sigmaRef.current = renderer
-
-    const setHovered = (nodeId) => {
-      if (state.hovered === nodeId) return
-      state.hovered = nodeId
-      state.hoveredNeighbors = computeNeighbors(nodeId)
-      renderer.refresh({ skipIndexation: true })
+      drawPhotosOverlay(candidates, bbox)
     }
 
-    const setSelectedState = (nodeId) => {
-      state.selected = nodeId
-      state.selectedNeighbors = computeNeighbors(nodeId)
-      renderer.refresh({ skipIndexation: true })
-    }
+    function schedule() { if (!rafRef.current) rafRef.current = requestAnimationFrame(draw) }
+    scheduleRef.current = schedule
 
-    // Initial selected state
-    if (selectedRef.current?.id && g.hasNode(selectedRef.current.id)) {
-      setSelectedState(selectedRef.current.id)
-    }
-
-    renderer.on('enterNode', ({ node }) => {
-      if (isDraggingRef.current) return
-      setHovered(node)
-      const attrs = g.getNodeAttributes(node)
-      const nodePos = renderer.graphToViewport({ x: attrs.x, y: attrs.y })
-      onHoverRef.current?.({
-        id: node,
-        kind: attrs.kind,
-        label: attrs.label,
-        name: attrs.name,
-        members: attrs.members,
-        contact: attrs.contact || { name: attrs.name || attrs.label, nickname: attrs.nickname, org: attrs.org, title: attrs.title, categories: attrs.categories || [], emails: [], phones: [] },
-        contactId: attrs.contactId,
-        photo: attrs.photo,
-        org: attrs.org,
-        title: attrs.title,
-        nickname: attrs.nickname,
-        categories: attrs.categories || []
-      }, nodePos)
-    })
-
-    renderer.on('leaveNode', () => {
-      if (isDraggingRef.current) return
-      setHovered(null)
-      onHoverRef.current?.(null, null)
-    })
-
-    renderer.on('clickNode', ({ node }) => {
-      const attrs = g.getNodeAttributes(node)
-      const payload = {
-        id: node,
-        kind: attrs.kind,
-        label: attrs.label,
-        name: attrs.name,
-        members: attrs.members,
-        contact: attrs.contact,
-        contactId: attrs.contactId,
-        photo: attrs.photo,
-        tags: attrs.tags,
-        personId: attrs.kind === 'person' ? (attrs.contactId || attrs.contact?.uid || attrs.contact?.id || node.replace(/^p:/, '')) : undefined
-      }
-      setSelectedState(node)
-      onSelectRef.current?.(payload)
-    })
-
-    renderer.on('clickStage', () => {
-      setSelectedState(null)
-      onSelectRef.current?.(null)
-      setHovered(null)
-      onHoverRef.current?.(null, null)
-    })
-
-    const drawPhotos = () => {
-      const overlay = overlayRef.current
-      const r = rr.current
-      if (!overlay || !r) return
-      const container = boxRef.current
-      if (!container) return
-      const w = container.clientWidth
-      const h = container.clientHeight
-      if (overlay.width !== w || overlay.height !== h) {
-        overlay.width = w
-        overlay.height = h
-      }
-      const ctx = overlay.getContext('2d')
-      if (!ctx) return
-      ctx.clearRect(0, 0, w, h)
-
-      const gph = r.getGraph()
-      const cam = r.getCamera()
+    function drawPhotosOverlay(candidates, bbox) {
+      if (!overlay) return
+      const ctx = overlay.getContext('2d'); if (!ctx) return
+      const w = overlay.width, h = overlay.height
+      ctx.clearRect(0,0,w,h)
       const ratio = cam.ratio
       const showByZoom = ratio < 0.45
-      const sel = state.selected
-      const hov = state.hovered
-      const maxDraw = 250
+      const sel = state.selected, hov = state.hovered
       let drawn = 0
-
-      // Viewport bbox in graph coords
-      const corners = [
-        r.viewportToGraph({ x: -50, y: -50 }),
-        r.viewportToGraph({ x: w + 50, y: -50 }),
-        r.viewportToGraph({ x: w + 50, y: h + 50 }),
-        r.viewportToGraph({ x: -50, y: h + 50 })
-      ]
-      const xs = corners.map(c => c.x), ys = corners.map(c => c.y)
-      const bbox = { x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys) }
-      const idx = spatialRef.current
-      let candidates = idx ? querySpatialIndex(idx, bbox) : []
-      // Always include focused nodes
-      const focusSet = new Set(candidates)
-      if (sel && gph.hasNode(sel) && !focusSet.has(sel)) candidates.push(sel)
-      if (hov && gph.hasNode(hov) && !focusSet.has(hov)) candidates.push(hov)
-
-      for (const node of candidates) {
-        if (drawn >= maxDraw) break
-        if (!gph.hasNode(node)) continue
-        const attr = gph.getNodeAttributes(node)
-        if (attr.hidden) continue
-        if (attr.kind !== 'person') continue
-        const photo = attr.photo || attr.contact?.photo
-        if (!photo) continue
-        const isFocus = node === sel || node === hov
+      for (const id of candidates) {
+        if (drawn >= 200) break
+        const attr = g.nodes.get(id); if (!attr || attr.kind!=='person') continue
+        const photo = attr.photo || attr.contact?.photo; if (!photo) continue
+        const isFocus = id===sel || id===hov
         if (!isFocus && !showByZoom) continue
-        const vp = r.graphToViewport({ x: attr.x, y: attr.y })
-        if (vp.x < -60 || vp.y < -60 || vp.x > w + 60 || vp.y > h + 60) continue
-        const size = r.getNodeDisplayData(node)?.size || attr.size || 8
-        const screenSize = Math.max(8, size / Math.max(ratio, 0.01))
-        const r2 = screenSize * 0.95
-
+        const sx = ((attr.x - cam.x) / ratio) + w/2
+        const sy = ((attr.y - cam.y) / ratio) + h/2
+        if (sx<-60||sy<-60||sx>w+60||sy>h+60) continue
+        const r2 = Math.max(6, (attr.size * 1.1) / ratio)
         let img = imageCacheRef.current.get(photo)
-        if (!img) {
-          img = new Image()
-          img.crossOrigin = 'anonymous'
-          img.src = photo
-          imageCacheRef.current.set(photo, img)
-          img.onload = () => { try { r.refresh({ skipIndexation: true }) } catch {} }
-          continue
-        }
-        if (!img.complete || !img.naturalWidth) continue
-
-        ctx.save()
-        ctx.beginPath()
-        ctx.rect(vp.x - r2, vp.y - r2, r2 * 2, r2 * 2)
-        ctx.closePath()
-        ctx.clip()
-        const iw = img.naturalWidth, ih = img.naturalHeight
-        const side = Math.min(iw, ih)
-        const sx = (iw - side) / 2
-        const sy = (ih - side) / 2
-        ctx.drawImage(img, sx, sy, side, side, vp.x - r2, vp.y - r2, r2 * 2, r2 * 2)
+        if (!img) { img=new Image(); img.crossOrigin='anonymous'; img.src=photo; imageCacheRef.current.set(photo,img); img.onload=schedule; continue }
+        if (!img.complete||!img.naturalWidth) continue
+        ctx.save(); ctx.beginPath(); ctx.rect(sx-r2, sy-r2, r2*2, r2*2); ctx.clip()
+        const iw=img.naturalWidth, ih=img.naturalHeight, side=Math.min(iw,ih)
+        ctx.drawImage(img,(iw-side)/2,(ih-side)/2,side,side,sx-r2,sy-r2,r2*2,r2*2)
         ctx.restore()
-
-        ctx.strokeStyle = node === sel ? '#ffd166' : (node === hov ? '#ffd166' : 'rgba(255,255,255,0.35)')
-        ctx.lineWidth = (node === sel || node === hov) ? 2.5 : 1.5
-        ctx.strokeRect(vp.x - r2, vp.y - r2, r2 * 2, r2 * 2)
+        ctx.strokeStyle = (id===sel||id===hov)?'#ffd166':'rgba(255,255,255,0.35)'
+        ctx.lineWidth = (id===sel||id===hov)?3:1.5
+        ctx.strokeRect(sx-r2,sy-r2,r2*2,r2*2)
         drawn++
       }
-    }
-
-    renderer.on('afterRender', drawPhotos)
-
-    // Drag nodes
-    renderer.on('downNode', (e) => {
-      isDraggingRef.current = true
-      draggedRef.current = e.node
-      g.setNodeAttribute(e.node, 'highlighted', true)
-      if (!renderer.getCustomBBox()) renderer.setCustomBBox(renderer.getBBox())
-    })
-
-    renderer.getMouseCaptor().on('mousemovebody', (e) => {
-      if (!isDraggingRef.current || !draggedRef.current) return
-      const pos = renderer.viewportToGraph(e)
-      g.setNodeAttribute(draggedRef.current, 'x', pos.x)
-      g.setNodeAttribute(draggedRef.current, 'y', pos.y)
-      e.preventSigmaDefault()
-      e.original.preventDefault()
-      e.original.stopPropagation()
-    })
-
-    const endDrag = () => {
-      if (draggedRef.current) {
-        g.removeNodeAttribute(draggedRef.current, 'highlighted')
-      }
-      isDraggingRef.current = false
-      draggedRef.current = null
-    }
-    renderer.getMouseCaptor().on('mouseup', endDrag)
-    renderer.getMouseCaptor().on('mouseleave', endDrag)
-
-    // LOD on camera move
-    renderer.getCamera().on('updated', () => {
-      renderer.refresh({ skipIndexation: true })
-    })
-
-    // expose for actions
-    renderer.__setSelected = setSelectedState
-    renderer.__setHovered = setHovered
-
-    if (actionsRef) {
-      actionsRef.current = {
-        fit: () => {
-          renderer.getCamera().animatedReset({ duration: 300 })
-        },
-        relayout: () => {
-          renderer.getCamera().animatedReset({ duration: 300 })
-          renderer.refresh()
+      // Selection/neighbor highlight boxes
+      const focusId = sel || hov
+      const neighbors = sel ? (stateRef.current.selectedNeighbors || new Set()) : (hov ? (stateRef.current.hoveredNeighbors || new Set()) : new Set())
+      for (const id of candidates) {
+        const attr = g.nodes.get(id); if (!attr) continue
+        if (!nodeVisible(id, attr)) continue
+        const sx = ((attr.x - cam.x) / ratio) + w/2
+        const sy = ((attr.y - cam.y) / ratio) + h/2
+        if (sx<-100||sy<-100||sx>w+100||sy>h+100) continue
+        const r2 = Math.max(6, (attr.size * 1.1) / ratio)
+        if (id === sel) {
+          ctx.strokeStyle = '#ffd166'
+          ctx.lineWidth = 3
+          if (isCategoryKind(attr.kind)) { ctx.beginPath(); ctx.arc(sx, sy, r2+3, 0, Math.PI*2); ctx.stroke() }
+          else ctx.strokeRect(sx-r2-3, sy-r2-3, (r2+3)*2, (r2+3)*2)
+        } else if (focusId && neighbors.has(id)) {
+          ctx.strokeStyle = 'rgba(255,209,102,0.7)'
+          ctx.lineWidth = 2
+          if (isCategoryKind(attr.kind)) { ctx.beginPath(); ctx.arc(sx, sy, r2+2, 0, Math.PI*2); ctx.stroke() }
+          else ctx.strokeRect(sx-r2-2, sy-r2-2, (r2+2)*2, (r2+2)*2)
         }
       }
-    }
 
-    const ro = new ResizeObserver(() => {
-      try { renderer.refresh(); } catch {}
-    })
-    ro.observe(container)
-
-    // Focus on selected
-    if (selectedRef.current?.id && g.hasNode(selectedRef.current.id)) {
-      const a = g.getNodeAttributes(selectedRef.current.id)
-      renderer.getCamera().animate({ x: a.x, y: a.y, ratio: 0.5 }, { duration: 300 })
-    }
-
-    return () => {
-      try { ro.disconnect() } catch {}
-      try { renderer.kill() } catch {}
-      sigmaRef.current = null
-      graphRef.current = null
-      if (actionsRef) actionsRef.current = null
-    }
-  }, [theme, elements, nodes, edges]) // eslint-disable-line react-hooks/exhaustive-deps
-
-  // Apply position updates (recompute layout)
-  useEffect(() => {
-    const renderer = sigmaRef.current
-    const g = graphRef.current
-    if (!renderer || !g || !positions) return
-    let changed = 0
-    for (const [id, p] of Object.entries(positions)) {
-      if (g.hasNode(id) && p && typeof p.x === 'number') {
-        g.setNodeAttribute(id, 'x', p.x)
-        g.setNodeAttribute(id, 'y', p.y)
-        changed++
+      // Labels centered in box
+      const q = String(searchRef.current || '').trim().toLowerCase()
+      ctx.textAlign = 'center'
+      ctx.textBaseline = 'middle'
+      for (const id of candidates) {
+        const attr = g.nodes.get(id); if (!attr) continue
+        if (!nodeVisible(id, attr)) continue
+        let show = cam.ratio < 1.3
+        const isFocus = focusId && (id===focusId || neighbors.has(id))
+        if (id===sel || id===hov) show = true
+        if (q) { const hay=(attr.kind==='person'?`${attr.label||''} ${attr.org||''} ${attr.title||''} ${attr.nickname||''} ${(attr.categories||[]).join(' ')}`:`${attr.name||attr.label||''}`).toLowerCase(); if(hay.includes(q)) show=true }
+        if (!show) continue
+        const sx = ((attr.x - cam.x) / ratio) + w/2
+        const sy = ((attr.y - cam.y) / ratio) + h/2
+        if (sx<-120||sy<-120||sx>w+120||sy>h+120) continue
+        const r2 = Math.max(6, (attr.size * 1.1) / ratio)
+        const label = String(attr.label || attr.name || '')
+        const maxChars = Math.max(3, Math.floor((r2*1.8) / 7))
+        const text = label.length > maxChars ? label.slice(0, maxChars-1) + '…' : label
+        const fontSize = Math.max(9, Math.min(12, r2*0.7))
+        ctx.font = `${fontSize}px Inter, Segoe UI, sans-serif`
+        ctx.fillStyle = (id===sel) ? '#1a2330' : '#ffffff'
+        ctx.strokeStyle = 'rgba(0,0,0,0.35)'
+        ctx.lineWidth = 2
+        ctx.strokeText(text, sx, sy)
+        ctx.fillText(text, sx, sy)
       }
     }
-    if (changed) {
-      spatialRef.current = buildSpatialIndex(g)
-      renderer.refresh()
+
+    function screenToGraph(x,y){ return { x: (x - canvas.width/2)*cam.ratio + cam.x, y: (y - canvas.height/2)*cam.ratio + cam.y } }
+    function pickNode(sx,sy){
+      const p = screenToGraph(sx,sy)
+      let best=null, bestD=Infinity
+      for (const [id,attr] of g.nodes) {
+        if (!nodeVisible(id,attr)) continue
+        const dx=p.x-attr.x, dy=p.y-attr.y, d=dx*dx+dy*dy
+        const r = (attr.size || 10) * 1.2
+        if (d < r*r && d < bestD) { best=id; bestD=d }
+      }
+      return best
     }
+
+    function onWheel(e){
+      e.preventDefault()
+      const rect = canvas.getBoundingClientRect()
+      const mx = (e.clientX-rect.left)*(canvas.width/rect.width)
+      const my = (e.clientY-rect.top)*(canvas.height/rect.height)
+      const before = screenToGraph(mx,my)
+      const factor = e.deltaY < 0 ? 0.9 : 1.1
+      cam.ratio = Math.max(0.05, Math.min(20, cam.ratio*factor))
+      const after = screenToGraph(mx,my)
+      cam.x += before.x-after.x; cam.y += before.y-after.y
+      schedule()
+    }
+    function onMouseDown(e){
+      const rect=canvas.getBoundingClientRect()
+      const mx=(e.clientX-rect.left)*(canvas.width/rect.width)
+      const my=(e.clientY-rect.top)*(canvas.height/rect.height)
+      const node = pickNode(mx,my)
+      if (node) { dragRef.current = { node, mx, my, moved:false }; }
+      else { dragRef.current = { pan:true, mx, my, camX:cam.x, camY:cam.y } }
+    }
+    function onMouseMove(e){
+      const rect=canvas.getBoundingClientRect()
+      const mx=(e.clientX-rect.left)*(canvas.width/rect.width)
+      const my=(e.clientY-rect.top)*(canvas.height/rect.height)
+      const dr = dragRef.current
+      if (dr) {
+        if (dr.pan) {
+          cam.x = dr.camX - (mx-dr.mx)*cam.ratio
+          cam.y = dr.camY - (my-dr.my)*cam.ratio
+          schedule(); return
+        }
+        if (dr.node) {
+          const p = screenToGraph(mx,my)
+          const n = g.nodes.get(dr.node); if (n) { n.x=p.x; n.y=p.y; dr.moved=true; spatialRef.current = buildSpatialIndex(g); schedule() }
+          return
+        }
+      }
+      const node = pickNode(mx,my)
+      if (node !== state.hovered) {
+        state.hovered = node; computeState(); schedule()
+        if (node) {
+          const attr = g.nodes.get(node)
+          const vp = { x: ((attr.x-cam.x)/cam.ratio)+rect.width/2, y: ((attr.y-cam.y)/cam.ratio)+rect.height/2 }
+          onHoverRef.current?.({ id:node, kind:attr.kind, label:attr.label, name:attr.name, members:attr.members, contact:attr.contact||{name:attr.name||attr.label,nickname:attr.nickname,org:attr.org,title:attr.title,categories:attr.categories||[],emails:[],phones:[]}, contactId:attr.contactId, photo:attr.photo, org:attr.org, title:attr.title, nickname:attr.nickname, categories:attr.categories||[] }, vp)
+        } else onHoverRef.current?.(null,null)
+      }
+    }
+    function onMouseUp(e){
+      const dr = dragRef.current
+      if (dr && dr.node && !dr.moved) {
+        const node = dr.node
+        const attr = g.nodes.get(node)
+        state.selected = node; computeState(); schedule()
+        onSelectRef.current?.({ id:node, kind:attr.kind, label:attr.label, name:attr.name, members:attr.members, contact:attr.contact, contactId:attr.contactId, photo:attr.photo, tags:attr.tags, personId: attr.kind==='person' ? (attr.contactId||node.replace(/^p:/,'')) : undefined })
+      } else if (dr && dr.pan && Math.abs(e.clientX-(dr.mx||0))<2) {
+        // click stage
+      }
+      if (dr && dr.pan) {
+        // check if it was a click
+        const rect=canvas.getBoundingClientRect()
+        const mx=(e.clientX-rect.left)*(canvas.width/rect.width)
+        const my=(e.clientY-rect.top)*(canvas.height/rect.height)
+        if (Math.hypot(mx-dr.mx,my-dr.my) < 5) { state.selected=null; computeState(); schedule(); onSelectRef.current?.(null) }
+      }
+      dragRef.current = null
+    }
+    function onLeave(){ if (state.hovered){ state.hovered=null; computeState(); schedule(); onHoverRef.current?.(null,null) } }
+
+    canvas.addEventListener('wheel', onWheel, {passive:false})
+    canvas.addEventListener('mousedown', onMouseDown)
+    window.addEventListener('mousemove', onMouseMove)
+    window.addEventListener('mouseup', onMouseUp)
+    canvas.addEventListener('mouseleave', onLeave)
+
+    const ro = new ResizeObserver(schedule); ro.observe(wrap)
+
+    // initial camera fit
+    resize()
+    let minX=Infinity,maxX=-Infinity,minY=Infinity,maxY=-Infinity
+    for (const [,n] of g.nodes){ minX=Math.min(minX,n.x); maxX=Math.max(maxX,n.x); minY=Math.min(minY,n.y); maxY=Math.max(maxY,n.y) }
+    if (isFinite(minX)) { cam.x=(minX+maxX)/2; cam.y=(minY+maxY)/2; const w=canvas.width||800,h=canvas.height||600; cam.ratio=Math.max((maxX-minX)/(w*0.8),(maxY-minY)/(h*0.8),0.1) }
+
+    if (actionsRef) actionsRef.current = {
+      fit: () => { let a=Infinity,b=-Infinity,c=Infinity,d=-Infinity; for(const [,n] of g.nodes){a=Math.min(a,n.x);b=Math.max(b,n.x);c=Math.min(c,n.y);d=Math.max(d,n.y)} if(isFinite(a)){cam.x=(a+b)/2;cam.y=(c+d)/2;const w=canvas.width||800,h=canvas.height||600;cam.ratio=Math.max((b-a)/(w*0.8),(d-c)/(h*0.8),0.1); schedule()} },
+      relayout: () => schedule()
+    }
+
+    schedule()
+
+    return () => {
+      cancelAnimationFrame(rafRef.current)
+      ro.disconnect()
+      canvas.removeEventListener('wheel', onWheel)
+      canvas.removeEventListener('mousedown', onMouseDown)
+      window.removeEventListener('mousemove', onMouseMove)
+      window.removeEventListener('mouseup', onMouseUp)
+      canvas.removeEventListener('mouseleave', onLeave)
+      if (actionsRef) actionsRef.current = null
+      glRef.current = null
+    }
+  }, [theme, elements, nodes, edges]) // eslint-disable-line
+
+  // positions update
+  useEffect(() => {
+    const g = graphRef.current; if (!g || !positions) return
+    let changed=0
+    for (const [id,p] of Object.entries(positions)) { const n=g.nodes.get(id); if(n && p){ n.x=p.x; n.y=p.y; changed++ } }
+    if (changed) { resolveCollisions(g, 4); spatialRef.current = buildSpatialIndex(g); scheduleRef.current?.() }
   }, [positions])
 
-  // Selection prop changes
+  // selection/search/filter/focus updates
+  useEffect(() => { stateRef.current.selected = selected?.id || null; const g=graphRef.current; if(g){ const s=stateRef.current; s.selectedNeighbors = s.selected ? new Set([s.selected, ...g.edges.filter(e=>e.source===s.selected||e.target===s.selected).flatMap(e=>[e.source,e.target])]) : new Set() } scheduleRef.current?.() }, [selected])
+  useEffect(() => { scheduleRef.current?.() }, [search, filters])
   useEffect(() => {
-    const renderer = sigmaRef.current
-    const g = graphRef.current
-    if (!renderer || !g) return
-    const id = selected?.id || null
-    if (renderer.__setSelected) renderer.__setSelected(id)
-    if (id && g.hasNode(id)) {
-      const a = g.getNodeAttributes(id)
-      renderer.getCamera().animate({ x: a.x, y: a.y, ratio: Math.min(renderer.getCamera().ratio, 0.7) }, { duration: 250 })
-    }
-  }, [selected])
-
-  // Search/filter changes -> refresh reducers
-  useEffect(() => {
-    const renderer = sigmaRef.current
-    if (!renderer) return
-    renderer.refresh({ skipIndexation: true })
-  }, [search, filters])
-
-  // Focus
-  useEffect(() => {
-    const renderer = sigmaRef.current
-    const g = graphRef.current
-    if (!renderer || !g || !focus?.id) return
-    if (g.hasNode(focus.id)) {
-      const a = g.getNodeAttributes(focus.id)
-      renderer.getCamera().animate({ x: a.x, y: a.y, ratio: 0.4 }, { duration: 350 })
-    }
+    const g=graphRef.current; if(!g||!focus?.id) return
+    const n=g.nodes.get(focus.id); if(n){ cameraRef.current.x=n.x; cameraRef.current.y=n.y; cameraRef.current.ratio=Math.min(cameraRef.current.ratio,0.7); scheduleRef.current?.() }
   }, [focus])
 
+  // redraw on prop changes handled by specific effects above
+
   return (
-    <div className="graph-box" style={{ position: 'absolute', inset: 0 }}>
-      <div ref={boxRef} style={{ position: 'absolute', inset: 0 }} />
-      <canvas ref={overlayRef} style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }} />
+    <div className="graph-box" ref={wrapRef} style={{position:'absolute',inset:0}}>
+      <canvas ref={canvasRef} style={{position:'absolute',inset:0,width:'100%',height:'100%'}} />
+      <canvas ref={overlayRef} style={{position:'absolute',inset:0,width:'100%',height:'100%',pointerEvents:'none'}} />
     </div>
   )
 }
