@@ -62,7 +62,10 @@ export function buildGraph (contacts) {
     }
   }
 
-  const elements = []
+  const nodes = []
+  const edges = []
+  const elements = [] // keep for compatibility
+
   for (const cn of cats.values()) {
     const data = {
       id: cn.id,
@@ -72,38 +75,53 @@ export function buildGraph (contacts) {
       color: cn.color,
       level: cn.level,
       members: cn.members.map(m => m.uid || m.id),
-      tags: []
+      tags: [],
+      parent: cn.parent || null
     }
-    if (cn.parent) data.parent = cn.parent
-    elements.push({ data })
+    nodes.push(data)
+    elements.push({ data: { ...data } })
   }
+
   for (const c of contacts) {
     const firstCat = (c.categories || [])[0]
     const col = firstCat ? colorsFor(firstCat).person : 'hsl(215, 14%, 62%)'
-    elements.push({
-      data: {
-        id: 'p:' + (c.uid || c.id),
-        label: c.nickname ? `${c.fn || c.name} (${c.nickname})` : (c.fn || c.name),
-        kind: 'person',
-        color: col,
-        photo: c.photo || undefined,
-        contact: c,
-        tags: c.tagIds,
-        standalone: !(c.categories && c.categories.length)
-      }
-    })
+    const data = {
+      id: 'p:' + (c.uid || c.id),
+      label: c.nickname ? `${c.fn || c.name} (${c.nickname})` : (c.fn || c.name),
+      kind: 'person',
+      color: col,
+      photo: c.photo || undefined,
+      contact: c,
+      tags: c.tagIds,
+      standalone: !(c.categories && c.categories.length)
+    }
+    nodes.push(data)
+    elements.push({ data: { ...data } })
   }
+
+  // Person -> leaf category edges
   for (const c of contacts) {
     const pid = 'p:' + (c.uid || c.id)
     for (const tid of (c.tagIds || [])) {
-      elements.push({
-        data: { id: `e:${pid}:${tid}`, source: pid, target: tid, kind: 'member', color: 'hsl(160, 45%, 46%)' }
-      })
+      const e = { id: `e:${pid}:${tid}`, source: pid, target: tid, kind: 'member', color: 'hsl(160, 45%, 46%)' }
+      edges.push(e)
+      elements.push({ data: { ...e } })
+    }
+  }
+
+  // Hierarchy edges: subsubcategory -> subcategory -> category
+  for (const cn of cats.values()) {
+    if (cn.parent) {
+      const e = { id: `h:${cn.id}:${cn.parent}`, source: cn.id, target: cn.parent, kind: 'hierarchy', color: cn.color }
+      edges.push(e)
+      elements.push({ data: { ...e } })
     }
   }
 
   const catList = [...cats.values()].sort((a, b) => b.members.length - a.members.length)
   return {
+    nodes,
+    edges,
     elements,
     categories: catList,
     categoryById: new Map(catList.map(x => [x.id, x])),

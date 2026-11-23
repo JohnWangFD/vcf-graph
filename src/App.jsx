@@ -133,7 +133,8 @@ export default function App () {
       <main className="main">
         {loading && <div className="loading">Loading contacts…</div>}
         <GraphView
-          elements={graph.elements}
+          nodes={graph.nodes}
+          edges={graph.edges}
           filters={filters}
           search={search}
           selected={selected}

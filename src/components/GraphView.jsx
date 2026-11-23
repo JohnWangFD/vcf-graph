@@ -1,475 +1,464 @@
 import { useEffect, useRef } from 'react'
-import cytoscape from 'cytoscape'
-import fcose from 'cytoscape-fcose'
+import Graph from 'graphology'
+import Sigma from 'sigma'
 
-cytoscape.use(fcose)
-
-const LAYOUT = {
-  name: 'fcose',
-  animate: false,
-  quality: 'default',
-  padding: 40,
-  nodeSeparation: 70,
-  idealEdgeLength: () => 80,
-  nodeRepulsion: 4500,
-  randomize: true,
-  numIter: 1200
+function nodeSize(kind) {
+  if (kind === 'category') return 14
+  if (kind === 'subcategory') return 10
+  if (kind === 'subsubcategory') return 8
+  return 5
 }
 
-const CACHE_KEY = 'vcf-graph-positions-v1'
-function loadCachedPositions() {
-  try {
-    const raw = localStorage.getItem(CACHE_KEY)
-    if (!raw) return null
-    return JSON.parse(raw)
-  } catch { return null }
-}
-function saveCachedPositions(cy) {
-  try {
-    const pos = {}
-    cy.nodes().forEach(n => { const p = n.position(); pos[n.id()] = { x: p.x, y: p.y } })
-    localStorage.setItem(CACHE_KEY, JSON.stringify(pos))
-  } catch {}
+function isCategoryKind(kind) {
+  return kind === 'category' || kind === 'subcategory' || kind === 'subsubcategory'
 }
 
-export default function GraphView ({ elements, filters, search, selected, onSelect, focus, actionsRef, onHover, theme = 'dark' }) {
+export default function GraphView({
+  elements, nodes, edges, positions, filters, search, selected,
+  onSelect, focus, actionsRef, onHover, theme = 'dark'
+}) {
   const boxRef = useRef(null)
-  const cyRef = useRef(null)
+  const sigmaRef = useRef(null)
+  const graphRef = useRef(null)
   const onSelectRef = useRef(onSelect)
   onSelectRef.current = onSelect
-  const filtersRef = useRef(filters)
-  filtersRef.current = filters
-  const searchRef = useRef(search)
-  searchRef.current = search
-  const selectedRef = useRef(selected)
-  selectedRef.current = selected
   const onHoverRef = useRef(onHover)
   onHoverRef.current = onHover
-  const prevSelRef = useRef(null)
 
+  const selectedRef = useRef(selected)
+  selectedRef.current = selected
+  const searchRef = useRef(search)
+  searchRef.current = search
+  const filtersRef = useRef(filters)
+  filtersRef.current = filters
+  const hoverRef = useRef(null)
+  const draggedRef = useRef(null)
+  const isDraggingRef = useRef(false)
+
+  // Build source arrays from either nodes/edges or elements
+  const source = useRef({ nodes: [], edges: [] })
+  if (nodes && edges) {
+    source.current = { nodes, edges }
+  } else if (elements) {
+    const ns = []
+    const es = []
+    for (const el of elements) {
+      const d = el.data
+      if (!d) continue
+      if (d.source && d.target) es.push(d)
+      else ns.push(d)
+    }
+    source.current = { nodes: ns, edges: es }
+  }
+
+  // Create/recreate sigma when data/theme changes
   useEffect(() => {
-    if (!boxRef.current || !elements || !elements.length) return
+    const container = boxRef.current
+    const srcNodes = source.current.nodes
+    const srcEdges = source.current.edges
+    if (!container || !srcNodes.length) return
+
+    // Destroy previous
+    if (sigmaRef.current) {
+      try { sigmaRef.current.kill() } catch {}
+      sigmaRef.current = null
+      graphRef.current = null
+    }
 
     const dark = theme === 'dark'
-    const labelColor = dark ? '#aebac6' : '#2a3545'
-    const borderNode = dark ? 'rgba(255,255,255,0.28)' : 'rgba(0,0,0,0.18)'
-    const borderCat = dark ? 'rgba(255,255,255,0.45)' : 'rgba(0,0,0,0.25)'
+    const labelColor = dark ? '#c9d5e1' : '#243041'
+    const dimColor = dark ? '#2a3442' : '#d7dee7'
+    const edgeDefault = dark ? 'rgba(120,150,170,0.25)' : 'rgba(80,100,120,0.2)'
 
-    const STYLES = [
-      {
-        selector: 'node',
-        style: {
-          label: 'data(label)',
-          color: labelColor,
-          'font-size': 11,
-          'font-family': 'Inter, Segoe UI, system-ui, sans-serif',
-          'text-valign': 'top',
-          'text-halign': 'center',
-          'text-margin-y': 7,
-          'text-wrap': 'ellipsis',
-          'text-max-width': 130,
-          'background-color': 'data(color)',
-          'border-width': 1.5,
-          'border-color': borderNode,
-          'overlay-opacity': 0,
-          'transition-property': 'opacity',
-          'transition-duration': '150ms'
-        }
-      },
-      {
-        selector: 'node[kind = "person"]',
-        style: {
-          shape: 'ellipse',
-          width: 34,
-          height: 34,
-          'background-image': 'data(photo)',
-          'background-fit': 'cover',
-          'background-clip': 'node'
-        }
-      },
-      {
-        selector: 'node[kind = "person"][standalone]',
-        style: {
-          'border-style': 'dashed',
-          'border-color': '#ffd166'
-        }
-      },
-      {
-        selector: 'node[kind = "category"], node[kind = "subcategory"], node[kind = "subsubcategory"]',
-        style: {
-          shape: 'round-rectangle',
-          'font-weight': 600,
-          'border-width': 2,
-          'border-color': borderCat,
-          'background-opacity': 0.15,
-          'font-size': 11
-        }
-      },
-      {
-        selector: 'node[kind = "category"]',
-        style: { width: 50, height: 50, 'font-weight': 700, 'font-size': 12, 'z-index': 1, 'z-compound-depth': 'top' }
-      },
-      {
-        selector: 'node[kind = "subcategory"]',
-        style: { width: 36, height: 36, 'font-size': 10, 'z-index': 2, 'z-compound-depth': 'top' }
-      },
-      {
-        selector: 'node[kind = "subsubcategory"]',
-        style: { width: 26, height: 26, 'font-size': 9, 'z-index': 3, 'z-compound-depth': 'top' }
-      },
-      {
-        selector: 'node:parent',
-        style: {
-          'background-opacity': 0.08,
-          'border-width': 2,
-          'border-style': 'solid',
-          'padding': 15,
-          shape: 'round-rectangle',
-          'z-index': 0
-        }
-      },
-      {
-        selector: 'edge',
-        style: {
-          width: 1.5,
-          'curve-style': 'haystack',
-          'haystack-radius': 0.4,
-          'line-color': 'data(color)',
-          'line-opacity': 0.4,
-          'overlay-opacity': 0,
-          'transition-property': 'opacity',
-          'transition-duration': '150ms'
-        }
-      },
-      { selector: '.dim-hover', style: { opacity: 0.12 } },
-      { selector: '.q-dim', style: { opacity: 0.15 } },
-      { selector: 'node.hovered', style: { 'border-width': 4, 'border-color': '#ffd166' } },
-      { selector: 'node.sel', style: { 'border-width': 4, 'border-color': '#ffd166' } },
-      { selector: 'node.q-hit', style: { 'border-width': 3, 'border-color': '#7dd87d' } },
-      {
-        selector: 'node[kind = "category"].sel, node[kind = "subcategory"].sel, node[kind = "subsubcategory"].sel',
-        style: { 'background-color': '#ffd166', 'border-color': '#ffd166', 'border-width': 4, color: '#1a2330', 'background-opacity': 1 }
-      }
-    ]
+    const g = new Graph({ multi: false, type: 'undirected' })
+    const pos = positions || {}
 
-    const cached = loadCachedPositions()
-    const hasCache = cached && elements.every(el => !el.data || !el.data.id || cached[el.data.id])
-    const layoutOpts = hasCache
-      ? { name: 'preset', positions: (n) => cached[n.id()] || { x: 0, y: 0 }, fit: true, padding: 40 }
-      : LAYOUT
-
-    const cy = cytoscape({
-      container: boxRef.current,
-      elements,
-      style: STYLES,
-      wheelSensitivity: 0.2,
-      layout: layoutOpts
-    })
-    cyRef.current = cy
-
-    // Save positions after layout
-    cy.one('layoutstop', () => { saveCachedPositions(cy) })
-
-    cy.on('tap', 'node', e => onSelectRef.current(e.target.data()))
-    cy.on('tap', e => { if (e.target === cy) onSelectRef.current(null) })
-    cy.on('mouseover', 'node', e => {
-      const n = e.target
-      cy.batch(() => {
-        cy.elements().addClass('dim-hover')
-        n.closedNeighborhood().removeClass('dim-hover')
-        n.addClass('hovered')
+    for (const n of srcNodes) {
+      const p = pos[n.id]
+      const x = p ? p.x : (Math.random() - 0.5) * 1000
+      const y = p ? p.y : (Math.random() - 0.5) * 1000
+      g.addNode(n.id, {
+        x, y,
+        size: nodeSize(n.kind),
+        color: n.color || '#888',
+        label: n.label || n.name || n.id,
+        kind: n.kind,
+        level: n.level || 0,
+        name: n.name || n.label || '',
+        tags: n.tags || [],
+        members: n.members || [],
+        contact: n.contact || null,
+        photo: n.photo || null,
+        standalone: !!n.standalone,
+        parent: n.parent || null,
+        hidden: false,
+        zIndex: 0
       })
-      if (onHoverRef.current) onHoverRef.current(n.data(), n.renderedPosition())
-    })
-    cy.on('mouseout', 'node', () => {
-      cy.batch(() => {
-        cy.elements().removeClass('dim-hover')
-        cy.nodes().removeClass('hovered')
-      })
-      if (onHoverRef.current) onHoverRef.current(null, null)
-    })
+    }
 
-    // Double-click to collapse/expand compound nodes
-    cy.on('dbltap', 'node', e => {
-      const n = e.target
-      const d = n.data()
-      if (d.kind === 'person') return
-      const desc = n.descendants()
-      if (!desc.length) return
-      const currentlyHidden = desc.every(x => x.style('display') === 'none')
-      cy.batch(() => {
-        desc.forEach(x => x.style('display', currentlyHidden ? 'element' : 'none'))
-        cy.edges().forEach(ed => {
-          const srcHidden = ed.source().style('display') === 'none'
-          const tgtHidden = ed.target().style('display') === 'none'
-          ed.style('display', (srcHidden || tgtHidden) ? 'none' : 'element')
+    for (const e of srcEdges) {
+      if (!g.hasNode(e.source) || !g.hasNode(e.target)) continue
+      const id = e.id || `e:${e.source}:${e.target}`
+      if (g.hasEdge(id)) continue
+      try {
+        g.addEdgeWithKey(id, e.source, e.target, {
+          kind: e.kind || 'member',
+          color: e.color || edgeDefault,
+          size: e.kind === 'hierarchy' ? 1.2 : 0.8,
+          hidden: false
         })
-      })
+      } catch {}
+    }
+
+    graphRef.current = g
+
+    const state = {
+      hovered: null,
+      hoveredNeighbors: new Set(),
+      selected: selectedRef.current?.id || null,
+      selectedNeighbors: new Set()
+    }
+
+    const computeNeighbors = (id) => {
+      const s = new Set()
+      if (!id || !g.hasNode(id)) return s
+      s.add(id)
+      g.forEachNeighbor(id, (nb) => s.add(nb))
+      return s
+    }
+    state.selectedNeighbors = computeNeighbors(state.selected)
+
+    const rr = { current: null }
+    const renderer = new Sigma(g, container, {
+      renderLabels: true,
+      renderEdgeLabels: false,
+      labelDensity: 0.07,
+      labelGridCellSize: 60,
+      labelRenderedSizeThreshold: 6,
+      zIndex: true,
+      defaultNodeColor: '#888',
+      defaultEdgeColor: edgeDefault,
+      labelColor: { color: labelColor },
+      edgeLabelColor: { color: labelColor },
+      minCameraRatio: 0.02,
+      maxCameraRatio: 10,
+      nodeReducer: (node, data) => {
+        const res = { ...data }
+        const sel = state.selected
+        const hov = state.hovered
+        const q = String(searchRef.current || '').trim().toLowerCase()
+        const f = filtersRef.current || {}
+        const hiddenCats = new Set(f.hiddenCategories || [])
+        const collapse = !!f.collapseCategories
+
+        let visible = true
+        if (isCategoryKind(res.kind)) {
+          let cur = node
+          while (cur && g.hasNode(cur)) {
+            if (hiddenCats.has(cur)) { visible = false; break }
+            cur = g.getNodeAttribute(cur, 'parent')
+          }
+        } else {
+          const tags = res.tags || []
+          const tagHidden = tags.some(t => {
+            let cur = t
+            while (cur && g.hasNode(cur)) {
+              if (hiddenCats.has(cur)) return true
+              cur = g.getNodeAttribute(cur, 'parent')
+            }
+            return false
+          })
+          if (tagHidden) visible = false
+          if (visible && collapse && tags.length) visible = false
+        }
+        if (!visible) {
+          res.hidden = true
+          return res
+        }
+        res.hidden = false
+
+        let dimBySearch = false
+        let matchSearch = false
+        if (q) {
+          const contact = res.contact
+          const hay = (res.kind === 'person'
+            ? `${res.label || ''} ${contact?.org || ''} ${contact?.title || ''} ${contact?.nickname || ''} ${(contact?.categories || []).join(' ')}`
+            : `${res.name || res.label || ''} ${node}`
+          ).toLowerCase()
+          matchSearch = hay.includes(q)
+          if (!matchSearch) dimBySearch = true
+        }
+
+        let dimByFocus = false
+        const focusId = hov || sel
+        const focusNeighbors = hov ? state.hoveredNeighbors : state.selectedNeighbors
+        if (focusId && !focusNeighbors.has(node)) dimByFocus = true
+
+        if (dimBySearch || dimByFocus) {
+          res.color = dimColor
+          res.label = ''
+          res.zIndex = 0
+        }
+
+        if (matchSearch) {
+          res.color = '#7dd87d'
+          res.zIndex = 2
+        }
+
+        if (hov && node === hov) {
+          res.highlighted = true
+          res.zIndex = 3
+          res.size = (data.size || 5) * 1.3
+        }
+
+        if (sel && node === sel) {
+          res.highlighted = true
+          res.color = '#ffd166'
+          res.zIndex = 4
+          res.size = (data.size || 5) * 1.35
+          if (isCategoryKind(res.kind)) {
+            res.label = data.label
+            res.forceLabel = true
+          }
+        }
+
+        return res
+      },
+      edgeReducer: (edge, data) => {
+        const res = { ...data }
+        const r = rr.current
+        if (!r) return res
+        const gph = r.getGraph()
+        const src = gph.source(edge)
+        const tgt = gph.target(edge)
+        const srcAttr = gph.getNodeAttributes(src)
+        const tgtAttr = gph.getNodeAttributes(tgt)
+
+        const f = filtersRef.current || {}
+        const hiddenCats = new Set(f.hiddenCategories || [])
+        const collapse = !!f.collapseCategories
+        const nodeVisible = (id, attr) => {
+          if (isCategoryKind(attr.kind)) {
+            let cur = id
+            while (cur && gph.hasNode(cur)) {
+              if (hiddenCats.has(cur)) return false
+              cur = gph.getNodeAttribute(cur, 'parent')
+            }
+            return true
+          }
+          const tags = attr.tags || []
+          const tagHidden = tags.some(t => {
+            let cur = t
+            while (cur && gph.hasNode(cur)) {
+              if (hiddenCats.has(cur)) return true
+              cur = gph.getNodeAttribute(cur, 'parent')
+            }
+            return false
+          })
+          if (tagHidden) return false
+          if (collapse && tags.length) return false
+          return true
+        }
+        if (!nodeVisible(src, srcAttr) || !nodeVisible(tgt, tgtAttr)) {
+          res.hidden = true
+          return res
+        }
+
+        const focusId = state.hovered || state.selected
+        const focusNeighbors = state.hovered ? state.hoveredNeighbors : state.selectedNeighbors
+        if (focusId) {
+          const inFocus = focusNeighbors.has(src) && focusNeighbors.has(tgt) && (src === focusId || tgt === focusId)
+          if (!inFocus) {
+            res.hidden = true
+            return res
+          }
+          res.color = state.hovered ? '#ffd166' : '#7fb3ff'
+          res.size = (data.size || 1) * 1.6
+        } else {
+          res.hidden = false
+          const ratio = r.getCamera().ratio
+          if (ratio > 1.8 && data.kind !== 'hierarchy') res.hidden = true
+        }
+        return res
+      }
     })
+
+    rr.current = renderer
+    sigmaRef.current = renderer
+
+    const setHovered = (nodeId) => {
+      if (state.hovered === nodeId) return
+      state.hovered = nodeId
+      state.hoveredNeighbors = computeNeighbors(nodeId)
+      renderer.refresh({ skipIndexation: true })
+    }
+
+    const setSelectedState = (nodeId) => {
+      state.selected = nodeId
+      state.selectedNeighbors = computeNeighbors(nodeId)
+      renderer.refresh({ skipIndexation: true })
+    }
+
+    // Initial selected state
+    if (selectedRef.current?.id && g.hasNode(selectedRef.current.id)) {
+      setSelectedState(selectedRef.current.id)
+    }
+
+    renderer.on('enterNode', ({ node }) => {
+      if (isDraggingRef.current) return
+      setHovered(node)
+      const attrs = g.getNodeAttributes(node)
+      const nodePos = renderer.graphToViewport({ x: attrs.x, y: attrs.y })
+      onHoverRef.current?.({
+        id: node,
+        kind: attrs.kind,
+        label: attrs.label,
+        name: attrs.name,
+        members: attrs.members,
+        contact: attrs.contact,
+        photo: attrs.photo
+      }, nodePos)
+    })
+
+    renderer.on('leaveNode', () => {
+      if (isDraggingRef.current) return
+      setHovered(null)
+      onHoverRef.current?.(null, null)
+    })
+
+    renderer.on('clickNode', ({ node }) => {
+      const attrs = g.getNodeAttributes(node)
+      const payload = {
+        id: node,
+        kind: attrs.kind,
+        label: attrs.label,
+        name: attrs.name,
+        members: attrs.members,
+        contact: attrs.contact,
+        photo: attrs.photo,
+        tags: attrs.tags,
+        personId: attrs.kind === 'person' ? (attrs.contact?.uid || attrs.contact?.id || node.replace(/^p:/, '')) : undefined
+      }
+      setSelectedState(node)
+      onSelectRef.current?.(payload)
+    })
+
+    renderer.on('clickStage', () => {
+      setSelectedState(null)
+      onSelectRef.current?.(null)
+      setHovered(null)
+      onHoverRef.current?.(null, null)
+    })
+
+    // Drag nodes
+    renderer.on('downNode', (e) => {
+      isDraggingRef.current = true
+      draggedRef.current = e.node
+      g.setNodeAttribute(e.node, 'highlighted', true)
+      if (!renderer.getCustomBBox()) renderer.setCustomBBox(renderer.getBBox())
+    })
+
+    renderer.getMouseCaptor().on('mousemovebody', (e) => {
+      if (!isDraggingRef.current || !draggedRef.current) return
+      const pos = renderer.viewportToGraph(e)
+      g.setNodeAttribute(draggedRef.current, 'x', pos.x)
+      g.setNodeAttribute(draggedRef.current, 'y', pos.y)
+      e.preventSigmaDefault()
+      e.original.preventDefault()
+      e.original.stopPropagation()
+    })
+
+    const endDrag = () => {
+      if (draggedRef.current) {
+        g.removeNodeAttribute(draggedRef.current, 'highlighted')
+      }
+      isDraggingRef.current = false
+      draggedRef.current = null
+    }
+    renderer.getMouseCaptor().on('mouseup', endDrag)
+    renderer.getMouseCaptor().on('mouseleave', endDrag)
+
+    // LOD on camera move
+    renderer.getCamera().on('updated', () => {
+      renderer.refresh({ skipIndexation: true })
+    })
+
+    // expose for actions
+    renderer.__setSelected = setSelectedState
+    renderer.__setHovered = setHovered
 
     if (actionsRef) {
       actionsRef.current = {
-        relayout: () => { try { localStorage.removeItem(CACHE_KEY) } catch {} cy.layout({ ...LAYOUT, randomize: true }).run() },
-        fit: () => cy.fit(undefined, 40)
-      }
-    }
-
-    // LOD
-    const applyLOD = () => {
-      const z = cy.zoom()
-      cy.batch(() => {
-        if (z < 0.3) {
-          cy.nodes().style('label', '')
-          cy.edges().style('display', 'none')
-        } else if (z < 0.7) {
-          cy.nodes().style('label', 'data(label)')
-          cy.edges().style('display', 'none')
-        } else {
-          cy.nodes().style('label', 'data(label)')
-          cy.edges().style('display', 'element')
-        }
-      })
-    }
-    const applyCull = () => {
-      const ext = cy.extent()
-      const margin = 100 / cy.zoom()
-      cy.batch(() => {
-        cy.nodes().forEach(n => {
-          const p = n.position()
-          const visible = p.x >= ext.x1 - margin && p.x <= ext.x2 + margin &&
-                          p.y >= ext.y1 - margin && p.y <= ext.y2 + margin
-          n.style('display', visible ? 'element' : 'none')
-        })
-      })
-    }
-    cy.on('zoom', applyLOD)
-    cy.on('pan', applyCull)
-    cy.on('zoom', applyCull)
-    applyLOD()
-    applyCull()
-
-    // Selection handling with imperative yellow highlight
-    const prevSelRef = { current: null }
-    const handleSelect = (selected) => {
-      if (prevSelRef.current) {
-        const prev = cy.$id(prevSelRef.current)
-        if (prev.nonempty()) {
-          prev.removeStyle('background-color')
-          prev.removeStyle('border-color')
-          prev.removeStyle('border-width')
-          prev.removeStyle('background-opacity')
-          prev.removeStyle('color')
-        }
-        prevSelRef.current = null
-      }
-      cy.elements().removeClass('sel sel-dim')
-      if (selected?.id) {
-        let node = cy.$id(selected.id)
-        if (node.empty()) {
-          node = cy.nodes().filter(n => n.id() === selected.id)
-        }
-        if (node.nonempty()) {
-          const isCat = node.data('kind') === 'category' || node.data('kind') === 'subcategory' || node.data('kind') === 'subsubcategory'
-          cy.elements().not(node).not(node.closedNeighborhood()).addClass('sel-dim')
-          node.addClass('sel')
-          node.removeClass('sel-dim')
-          if (isCat) {
-            node.style('background-color', '#ffd166')
-            node.style('border-color', '#ffd166')
-            node.style('border-width', 4)
-            node.style('background-opacity', 1)
-            node.style('color', '#1a2330')
-          } else {
-            node.style('border-color', '#ffd166')
-            node.style('border-width', 4)
-          }
-          cy.resize()
-          prevSelRef.current = selected.id
+        fit: () => {
+          renderer.getCamera().animatedReset({ duration: 300 })
+        },
+        relayout: () => {
+          renderer.getCamera().animatedReset({ duration: 300 })
+          renderer.refresh()
         }
       }
     }
 
-    // Apply initial selection
-    if (selectedRef.current?.id) {
-      handleSelect(selectedRef.current)
+    // Focus on selected
+    if (selectedRef.current?.id && g.hasNode(selectedRef.current.id)) {
+      const a = g.getNodeAttributes(selectedRef.current.id)
+      renderer.getCamera().animate({ x: a.x, y: a.y, ratio: 0.5 }, { duration: 300 })
     }
-
-    // Watch for selection changes
-    // (handled by parent via onSelect, but we also need to react to selected prop changes)
-    // We'll use a polling approach via the selected prop passed in
-
-    const ro = new ResizeObserver(() => cy.resize())
-    ro.observe(boxRef.current)
 
     return () => {
-      ro.disconnect()
-      cy.off('zoom', applyLOD)
-      cy.off('pan', applyCull)
-      cy.off('zoom', applyCull)
-      cy.destroy()
-      cyRef.current = null
+      try { renderer.kill() } catch {}
+      sigmaRef.current = null
+      graphRef.current = null
       if (actionsRef) actionsRef.current = null
     }
-  }, [elements, theme]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [theme, elements, nodes, edges]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // React to selected prop changes
+  // Apply position updates (recompute layout)
   useEffect(() => {
-    const cy = cyRef.current
-    if (!cy) return
-    // Re-run selection highlight
-    cy.elements().removeClass('sel sel-dim')
-    if (prevSelRef && prevSelRef.current) {
-      const prev = cy.$id(prevSelRef.current)
-      if (prev.nonempty()) {
-        prev.removeStyle('background-color')
-        prev.removeStyle('border-color')
-        prev.removeStyle('border-width')
-        prev.removeStyle('background-opacity')
-        prev.removeStyle('color')
+    const renderer = sigmaRef.current
+    const g = graphRef.current
+    if (!renderer || !g || !positions) return
+    let changed = 0
+    for (const [id, p] of Object.entries(positions)) {
+      if (g.hasNode(id) && p && typeof p.x === 'number') {
+        g.setNodeAttribute(id, 'x', p.x)
+        g.setNodeAttribute(id, 'y', p.y)
+        changed++
       }
     }
-    prevSelRef.current = null
-    if (selected?.id) {
-      let node = cy.$id(selected.id)
-      if (node.empty()) node = cy.nodes().filter(n => n.id() === selected.id)
-      if (node.nonempty()) {
-        const isCat = node.data('kind') === 'category' || node.data('kind') === 'subcategory' || node.data('kind') === 'subsubcategory'
-        cy.elements().not(node).not(node.closedNeighborhood()).addClass('sel-dim')
-        node.addClass('sel')
-        node.removeClass('sel-dim')
-        if (isCat) {
-          node.style('background-color', '#ffd166')
-          node.style('border-color', '#ffd166')
-          node.style('border-width', 4)
-          node.style('background-opacity', 1)
-          node.style('color', '#1a2330')
-        } else {
-          node.style('border-color', '#ffd166')
-          node.style('border-width', 4)
-        }
-        cy.resize()
-        prevSelRef.current = selected.id
-      }
+    if (changed) renderer.refresh()
+  }, [positions])
+
+  // Selection prop changes
+  useEffect(() => {
+    const renderer = sigmaRef.current
+    const g = graphRef.current
+    if (!renderer || !g) return
+    const id = selected?.id || null
+    if (renderer.__setSelected) renderer.__setSelected(id)
+    if (id && g.hasNode(id)) {
+      const a = g.getNodeAttributes(id)
+      renderer.getCamera().animate({ x: a.x, y: a.y, ratio: Math.min(renderer.getCamera().ratio, 0.7) }, { duration: 250 })
     }
   }, [selected])
 
-  // Apply search
+  // Search/filter changes -> refresh reducers
   useEffect(() => {
-    const cy = cyRef.current
-    if (!cy) return
-    const query = String(search || '').trim().toLowerCase()
-    cy.batch(() => {
-      cy.elements().removeClass('q-hit q-dim')
-      if (!query) return
-      const hits = cy.nodes().filter(n => {
-        const d = n.data()
-        const hay = (d.kind === 'person'
-          ? (d.label || '') + ' ' + (d.contact?.org || '') + ' ' + (d.contact?.title || '') + ' ' + (d.contact?.nickname || '') + ' ' + (d.contact?.categories || []).join(' ')
-          : (d.name || d.label || '') + ' ' + (d.path || '')).toLowerCase()
-        return hay.includes(query)
-      })
-      hits.addClass('q-hit')
-      cy.elements().not(hits.closedNeighborhood()).addClass('q-dim')
-    })
-  }, [search])
-
-  // Apply visibility filters
-  useEffect(() => {
-    const cy = cyRef.current
-    if (!cy) return
-    const hidden = new Set(filters?.hiddenCategories || [])
-    const collapse = filters?.collapseCategories
-    cy.batch(() => {
-      cy.nodes().forEach(n => {
-        const d = n.data()
-        let show = true
-        if (d.kind === 'category' || d.kind === 'subcategory' || d.kind === 'subsubcategory') {
-          show = !hidden.has(d.id)
-        } else {
-          show = !(d.tags || []).some(id => hidden.has(id))
-          if (show && collapse && (d.tags || []).length) show = false
-        }
-        n.style('display', show ? 'element' : 'none')
-      })
-      cy.edges().forEach(e => {
-        const visible = e.source().style('display') !== 'none' && e.target().style('display') !== 'none'
-        e.style('display', visible ? 'element' : 'none')
-      })
-    })
-  }, [filters])
+    const renderer = sigmaRef.current
+    if (!renderer) return
+    renderer.refresh({ skipIndexation: true })
+  }, [search, filters])
 
   // Focus
   useEffect(() => {
-    const cy = cyRef.current
-    if (!cy || !focus?.id) return
-    const el = cy.$id(focus.id)
-    if (el.nonempty()) {
-      el.removeClass('dim-hover')
-      if (cy.zoom() < 0.7) cy.zoom(0.9)
-      cy.center(el)
+    const renderer = sigmaRef.current
+    const g = graphRef.current
+    if (!renderer || !g || !focus?.id) return
+    if (g.hasNode(focus.id)) {
+      const a = g.getNodeAttributes(focus.id)
+      renderer.getCamera().animate({ x: a.x, y: a.y, ratio: 0.4 }, { duration: 350 })
     }
   }, [focus])
-
-  // Hover for tooltip
-  useEffect(() => {
-    const cy = cyRef.current
-    if (!cy) return
-    cy.on('mouseover', 'node', e => {
-      const n = e.target
-      cy.batch(() => {
-        cy.elements().addClass('dim-hover')
-        n.closedNeighborhood().removeClass('dim-hover')
-        n.addClass('hovered')
-      })
-      if (onHoverRef.current) onHoverRef.current(n.data(), n.renderedPosition())
-    })
-    cy.on('mouseout', 'node', () => {
-      cy.batch(() => {
-        cy.elements().removeClass('dim-hover')
-        cy.nodes().removeClass('hovered')
-      })
-      if (onHoverRef.current) onHoverRef.current(null, null)
-    })
-    return () => {
-      cy.off('mouseover', 'node')
-      cy.off('mouseout', 'node')
-    }
-  }, [])
-
-  // Tap handlers
-  useEffect(() => {
-    const cy = cyRef.current
-    if (!cy) return
-    cy.on('tap', 'node', e => onSelectRef.current(e.target.data()))
-    cy.on('tap', e => { if (e.target === cy) onSelectRef.current(null) })
-    return () => {
-      cy.off('tap', 'node')
-      cy.off('tap')
-    }
-  }, [])
-
-  // Double-click collapse
-  useEffect(() => {
-    const cy = cyRef.current
-    if (!cy) return
-    cy.on('dbltap', 'node', e => {
-      const n = e.target
-      const d = n.data()
-      if (d.kind === 'person') return
-      const desc = n.descendants()
-      if (!desc.length) return
-      const currentlyHidden = desc.every(x => x.style('display') === 'none')
-      cy.batch(() => {
-        desc.forEach(x => x.style('display', currentlyHidden ? 'element' : 'none'))
-        cy.edges().forEach(ed => {
-          const srcHidden = ed.source().style('display') === 'none'
-          const tgtHidden = ed.target().style('display') === 'none'
-          ed.style('display', (srcHidden || tgtHidden) ? 'none' : 'element')
-        })
-      })
-    })
-    return () => { cy.off('dbltap', 'node') }
-  }, [])
 
   return <div className="graph-box" ref={boxRef} />
 }
