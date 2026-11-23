@@ -14,6 +14,40 @@ function isCategoryKind(kind) {
   return kind === 'category' || kind === 'subcategory' || kind === 'subsubcategory'
 }
 
+function buildSpatialIndex(graph, cellSize = 120) {
+  const cells = new Map()
+  const ids = []
+  if (!graph) return { cells, cellSize, ids }
+  graph.forEachNode((id, attr) => {
+    if (attr.hidden) return
+    ids.push(id)
+    const cx = Math.floor(attr.x / cellSize)
+    const cy = Math.floor(attr.y / cellSize)
+    const key = cx + ',' + cy
+    let arr = cells.get(key)
+    if (!arr) { arr = []; cells.set(key, arr) }
+    arr.push(id)
+  })
+  return { cells, cellSize, ids }
+}
+
+function querySpatialIndex(index, bbox) {
+  if (!index) return []
+  const { cells, cellSize } = index
+  const minX = Math.floor(bbox.x0 / cellSize)
+  const maxX = Math.floor(bbox.x1 / cellSize)
+  const minY = Math.floor(bbox.y0 / cellSize)
+  const maxY = Math.floor(bbox.y1 / cellSize)
+  const out = []
+  for (let x = minX; x <= maxX; x++) {
+    for (let y = minY; y <= maxY; y++) {
+      const arr = cells.get(x + ',' + y)
+      if (arr) for (let i = 0; i < arr.length; i++) out.push(arr[i])
+    }
+  }
+  return out
+}
+
 export default function GraphView({
   elements, nodes, edges, positions, filters, search, selected,
   onSelect, focus, actionsRef, onHover, theme = 'dark'
@@ -23,6 +57,7 @@ export default function GraphView({
   const sigmaRef = useRef(null)
   const graphRef = useRef(null)
   const imageCacheRef = useRef(new Map())
+  const spatialRef = useRef(null)
   const onSelectRef = useRef(onSelect)
   onSelectRef.current = onSelect
   const onHoverRef = useRef(onHover)
@@ -115,6 +150,7 @@ export default function GraphView({
     }
 
     graphRef.current = g
+    spatialRef.current = buildSpatialIndex(g)
 
     const state = {
       hovered: null,
@@ -192,7 +228,7 @@ export default function GraphView({
         if (q) {
           const contact = res.contact
           const hay = (res.kind === 'person'
-            ? `${res.label || ''} ${contact?.org || ''} ${contact?.title || ''} ${contact?.nickname || ''} ${(contact?.categories || []).join(' ')}`
+            ? `${res.label || ''} ${res.org || contact?.org || ''} ${res.title || contact?.title || ''} ${res.nickname || contact?.nickname || ''} ${(res.categories || contact?.categories || []).join(' ')}`
             : `${res.name || res.label || ''} ${node}`
           ).toLowerCase()
           matchSearch = hay.includes(q)
@@ -208,6 +244,20 @@ export default function GraphView({
           res.color = dimColor
           res.label = ''
           res.zIndex = 0
+        }
+
+        // I3 LOD: at far zoom, hide non-focused person nodes for 100K readability
+        const camRatio = rr.current ? rr.current.getCamera().ratio : 1
+        if (camRatio > 2.3 && res.kind === 'person' && !matchSearch) {
+          const focusId = hov || sel
+          const focusNeighbors = hov ? state.hoveredNeighbors : state.selectedNeighbors
+          if (!focusId || !focusNeighbors.has(node)) {
+            res.hidden = true
+            return res
+          }
+        }
+        if (camRatio > 1.4) {
+          res.label = ''
         }
 
         if (matchSearch) {
@@ -325,8 +375,13 @@ export default function GraphView({
         label: attrs.label,
         name: attrs.name,
         members: attrs.members,
-        contact: attrs.contact,
-        photo: attrs.photo
+        contact: attrs.contact || { name: attrs.name || attrs.label, nickname: attrs.nickname, org: attrs.org, title: attrs.title, categories: attrs.categories || [], emails: [], phones: [] },
+        contactId: attrs.contactId,
+        photo: attrs.photo,
+        org: attrs.org,
+        title: attrs.title,
+        nickname: attrs.nickname,
+        categories: attrs.categories || []
       }, nodePos)
     })
 
@@ -345,9 +400,10 @@ export default function GraphView({
         name: attrs.name,
         members: attrs.members,
         contact: attrs.contact,
+        contactId: attrs.contactId,
         photo: attrs.photo,
         tags: attrs.tags,
-        personId: attrs.kind === 'person' ? (attrs.contact?.uid || attrs.contact?.id || node.replace(/^p:/, '')) : undefined
+        personId: attrs.kind === 'person' ? (attrs.contactId || attrs.contact?.uid || attrs.contact?.id || node.replace(/^p:/, '')) : undefined
       }
       setSelectedState(node)
       onSelectRef.current?.(payload)
@@ -385,19 +441,37 @@ export default function GraphView({
       const maxDraw = 250
       let drawn = 0
 
-      gph.forEachNode((node, attr) => {
-        if (drawn >= maxDraw) return
-        if (attr.hidden) return
-        if (attr.kind !== 'person') return
+      // Viewport bbox in graph coords
+      const corners = [
+        r.viewportToGraph({ x: -50, y: -50 }),
+        r.viewportToGraph({ x: w + 50, y: -50 }),
+        r.viewportToGraph({ x: w + 50, y: h + 50 }),
+        r.viewportToGraph({ x: -50, y: h + 50 })
+      ]
+      const xs = corners.map(c => c.x), ys = corners.map(c => c.y)
+      const bbox = { x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys) }
+      const idx = spatialRef.current
+      let candidates = idx ? querySpatialIndex(idx, bbox) : []
+      // Always include focused nodes
+      const focusSet = new Set(candidates)
+      if (sel && gph.hasNode(sel) && !focusSet.has(sel)) candidates.push(sel)
+      if (hov && gph.hasNode(hov) && !focusSet.has(hov)) candidates.push(hov)
+
+      for (const node of candidates) {
+        if (drawn >= maxDraw) break
+        if (!gph.hasNode(node)) continue
+        const attr = gph.getNodeAttributes(node)
+        if (attr.hidden) continue
+        if (attr.kind !== 'person') continue
         const photo = attr.photo || attr.contact?.photo
-        if (!photo) return
+        if (!photo) continue
         const isFocus = node === sel || node === hov
-        if (!isFocus && !showByZoom) return
+        if (!isFocus && !showByZoom) continue
         const vp = r.graphToViewport({ x: attr.x, y: attr.y })
-        if (vp.x < -50 || vp.y < -50 || vp.x > w + 50 || vp.y > h + 50) return
+        if (vp.x < -60 || vp.y < -60 || vp.x > w + 60 || vp.y > h + 60) continue
         const size = r.getNodeDisplayData(node)?.size || attr.size || 8
-        const screenSize = Math.max(8, size / ratio) // approximate
-        const radius = screenSize * 0.95
+        const screenSize = Math.max(8, size / Math.max(ratio, 0.01))
+        const r2 = screenSize * 0.95
 
         let img = imageCacheRef.current.get(photo)
         if (!img) {
@@ -406,18 +480,15 @@ export default function GraphView({
           img.src = photo
           imageCacheRef.current.set(photo, img)
           img.onload = () => { try { r.refresh({ skipIndexation: true }) } catch {} }
-          return
+          continue
         }
-        if (!img.complete || !img.naturalWidth) return
+        if (!img.complete || !img.naturalWidth) continue
 
         ctx.save()
         ctx.beginPath()
-        // person nodes are squares in our style
-        const r2 = radius
         ctx.rect(vp.x - r2, vp.y - r2, r2 * 2, r2 * 2)
         ctx.closePath()
         ctx.clip()
-        // cover
         const iw = img.naturalWidth, ih = img.naturalHeight
         const side = Math.min(iw, ih)
         const sx = (iw - side) / 2
@@ -425,12 +496,11 @@ export default function GraphView({
         ctx.drawImage(img, sx, sy, side, side, vp.x - r2, vp.y - r2, r2 * 2, r2 * 2)
         ctx.restore()
 
-        // border
         ctx.strokeStyle = node === sel ? '#ffd166' : (node === hov ? '#ffd166' : 'rgba(255,255,255,0.35)')
         ctx.lineWidth = (node === sel || node === hov) ? 2.5 : 1.5
         ctx.strokeRect(vp.x - r2, vp.y - r2, r2 * 2, r2 * 2)
         drawn++
-      })
+      }
     }
 
     renderer.on('afterRender', drawPhotos)
@@ -517,7 +587,10 @@ export default function GraphView({
         changed++
       }
     }
-    if (changed) renderer.refresh()
+    if (changed) {
+      spatialRef.current = buildSpatialIndex(g)
+      renderer.refresh()
+    }
   }, [positions])
 
   // Selection prop changes

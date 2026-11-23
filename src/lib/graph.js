@@ -84,16 +84,22 @@ export function buildGraph (contacts) {
 
   for (const c of contacts) {
     const firstCat = (c.categories || [])[0]
-    const col = firstCat ? colorsFor(firstCat).person : 'hsl(215, 14%, 62%)'
+    const col = firstCat ? colorsFor(firstCat).person : '#9AA0A6'
+    const contactId = c.uid || c.id
     const data = {
-      id: 'p:' + (c.uid || c.id),
+      id: 'p:' + contactId,
       label: c.nickname ? `${c.fn || c.name} (${c.nickname})` : (c.fn || c.name),
       kind: 'person',
       color: col,
       photo: c.photo || undefined,
-      contact: c,
+      contactId,
       tags: c.tagIds,
-      standalone: !(c.categories && c.categories.length)
+      standalone: !(c.categories && c.categories.length),
+      // lightweight fields for search/hover without full contact object
+      org: c.org || '',
+      title: c.title || '',
+      nickname: c.nickname || '',
+      categories: c.categories || []
     }
     nodes.push(data)
     elements.push({ data: { ...data } })
