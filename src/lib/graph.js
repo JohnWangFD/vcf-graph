@@ -30,10 +30,10 @@ function colorsFor (cat) {
   const { l1 } = splitCategory(cat)
   const hue = hueFor(l1.toLowerCase())
   return {
-    l1: `hsl(${hue}, 68%, 52%)`,
-    l2: `hsl(${hue}, 55%, 62%)`,
-    l3: `hsl(${hue}, 48%, 72%)`,
-    person: `hsl(${hue}, 40%, 78%)`
+    l1: '#4CAF50',
+    l2: '#66BB6A',
+    l3: '#81C784',
+    person: '#9AA0A6'
   }
 }
 

@@ -1,12 +1,13 @@
 import { useEffect, useRef } from 'react'
 import Graph from 'graphology'
 import Sigma from 'sigma'
+import { sdfCircle, sdfSquare, layerFill } from 'sigma/rendering'
 
 function nodeSize(kind) {
-  if (kind === 'category') return 14
-  if (kind === 'subcategory') return 10
-  if (kind === 'subsubcategory') return 8
-  return 5
+  if (kind === 'category') return 22
+  if (kind === 'subcategory') return 17
+  if (kind === 'subsubcategory') return 13
+  return 10
 }
 
 function isCategoryKind(kind) {
@@ -18,8 +19,10 @@ export default function GraphView({
   onSelect, focus, actionsRef, onHover, theme = 'dark'
 }) {
   const boxRef = useRef(null)
+  const overlayRef = useRef(null)
   const sigmaRef = useRef(null)
   const graphRef = useRef(null)
+  const imageCacheRef = useRef(new Map())
   const onSelectRef = useRef(onSelect)
   onSelectRef.current = onSelect
   const onHoverRef = useRef(onHover)
@@ -92,7 +95,8 @@ export default function GraphView({
         standalone: !!n.standalone,
         parent: n.parent || null,
         hidden: false,
-        zIndex: 0
+        zIndex: 0,
+        shape: isCategoryKind(n.kind) ? 'circle' : 'square'
       })
     }
 
@@ -130,6 +134,12 @@ export default function GraphView({
 
     const rr = { current: null }
     const renderer = new Sigma(g, container, {
+      primitives: {
+        nodes: {
+          shapes: [sdfCircle(), sdfSquare()],
+          layers: [layerFill()]
+        }
+      },
       renderLabels: true,
       renderEdgeLabels: false,
       labelDensity: 0.07,
@@ -350,6 +360,81 @@ export default function GraphView({
       onHoverRef.current?.(null, null)
     })
 
+    const drawPhotos = () => {
+      const overlay = overlayRef.current
+      const r = rr.current
+      if (!overlay || !r) return
+      const container = boxRef.current
+      if (!container) return
+      const w = container.clientWidth
+      const h = container.clientHeight
+      if (overlay.width !== w || overlay.height !== h) {
+        overlay.width = w
+        overlay.height = h
+      }
+      const ctx = overlay.getContext('2d')
+      if (!ctx) return
+      ctx.clearRect(0, 0, w, h)
+
+      const gph = r.getGraph()
+      const cam = r.getCamera()
+      const ratio = cam.ratio
+      const showByZoom = ratio < 0.45
+      const sel = state.selected
+      const hov = state.hovered
+      const maxDraw = 250
+      let drawn = 0
+
+      gph.forEachNode((node, attr) => {
+        if (drawn >= maxDraw) return
+        if (attr.hidden) return
+        if (attr.kind !== 'person') return
+        const photo = attr.photo || attr.contact?.photo
+        if (!photo) return
+        const isFocus = node === sel || node === hov
+        if (!isFocus && !showByZoom) return
+        const vp = r.graphToViewport({ x: attr.x, y: attr.y })
+        if (vp.x < -50 || vp.y < -50 || vp.x > w + 50 || vp.y > h + 50) return
+        const size = r.getNodeDisplayData(node)?.size || attr.size || 8
+        const screenSize = Math.max(8, size / ratio) // approximate
+        const radius = screenSize * 0.95
+
+        let img = imageCacheRef.current.get(photo)
+        if (!img) {
+          img = new Image()
+          img.crossOrigin = 'anonymous'
+          img.src = photo
+          imageCacheRef.current.set(photo, img)
+          img.onload = () => { try { r.refresh({ skipIndexation: true }) } catch {} }
+          return
+        }
+        if (!img.complete || !img.naturalWidth) return
+
+        ctx.save()
+        ctx.beginPath()
+        // person nodes are squares in our style
+        const r2 = radius
+        ctx.rect(vp.x - r2, vp.y - r2, r2 * 2, r2 * 2)
+        ctx.closePath()
+        ctx.clip()
+        // cover
+        const iw = img.naturalWidth, ih = img.naturalHeight
+        const side = Math.min(iw, ih)
+        const sx = (iw - side) / 2
+        const sy = (ih - side) / 2
+        ctx.drawImage(img, sx, sy, side, side, vp.x - r2, vp.y - r2, r2 * 2, r2 * 2)
+        ctx.restore()
+
+        // border
+        ctx.strokeStyle = node === sel ? '#ffd166' : (node === hov ? '#ffd166' : 'rgba(255,255,255,0.35)')
+        ctx.lineWidth = (node === sel || node === hov) ? 2.5 : 1.5
+        ctx.strokeRect(vp.x - r2, vp.y - r2, r2 * 2, r2 * 2)
+        drawn++
+      })
+    }
+
+    renderer.on('afterRender', drawPhotos)
+
     // Drag nodes
     renderer.on('downNode', (e) => {
       isDraggingRef.current = true
@@ -399,6 +484,11 @@ export default function GraphView({
       }
     }
 
+    const ro = new ResizeObserver(() => {
+      try { renderer.refresh(); } catch {}
+    })
+    ro.observe(container)
+
     // Focus on selected
     if (selectedRef.current?.id && g.hasNode(selectedRef.current.id)) {
       const a = g.getNodeAttributes(selectedRef.current.id)
@@ -406,6 +496,7 @@ export default function GraphView({
     }
 
     return () => {
+      try { ro.disconnect() } catch {}
       try { renderer.kill() } catch {}
       sigmaRef.current = null
       graphRef.current = null
@@ -460,5 +551,10 @@ export default function GraphView({
     }
   }, [focus])
 
-  return <div className="graph-box" ref={boxRef} />
+  return (
+    <div className="graph-box" style={{ position: 'absolute', inset: 0 }}>
+      <div ref={boxRef} style={{ position: 'absolute', inset: 0 }} />
+      <canvas ref={overlayRef} style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }} />
+    </div>
+  )
 }

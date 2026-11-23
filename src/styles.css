@@ -112,9 +112,10 @@ section h2 .soft { opacity: .7; }
   display: inline-block;
   flex: none;
 }
-.dot.person { background: hsl(215, 55%, 70%); }
+.dot.person { background: #9AA0A6; border-radius: 2px; }
 .dot.company { background: hsl(30, 68%, 52%); }
 .dot.tag { background: hsl(160, 45%, 46%); }
+.dot.category { background: #4CAF50; border-radius: 50%; }
 .filter-list { display: flex; flex-direction: column; max-height: 224px; overflow-y: auto; }
 .filter-list .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .filter-list .count { color: var(--muted); font-size: 11px; }
@@ -348,4 +349,3 @@ section h2 .soft { opacity: .7; }
 .chip.editable button:hover { color: var(--danger); }
 .add-cat { margin-top: 4px; }
 .loading { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); z-index: 5; }
-.dot.category { background: hsl(160, 45%, 46%); }

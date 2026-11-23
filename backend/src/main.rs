@@ -436,22 +436,82 @@ fn compute_layout(db: &HashMap<String, Contact>) -> HashMap<String, Position> {
         }
     }
 
-    // Run Barnes-Hut layout
-    let positions = layout::barnes_hut_layout(
-        n,
-        &edges,
-        100,    // iterations
-        5000.0, // repulsion
-        0.05,   // attraction
-        80.0,   // ideal length
-        0.8,    // theta
-    );
-
-    // Map back to ids
-    let mut result = HashMap::new();
-    for (i, id) in node_ids.iter().enumerate() {
-        result.insert(id.clone(), Position { x: positions[i].x, y: positions[i].y });
+    // Detect isolated nodes (degree 0) and lay them out separately
+    let mut degree = vec![0usize; n];
+    for &(a, b) in &edges {
+        if a < n { degree[a] += 1; }
+        if b < n { degree[b] += 1; }
     }
+
+    let mut connected_indices: Vec<usize> = Vec::new();
+    let mut isolated_indices: Vec<usize> = Vec::new();
+    for i in 0..n {
+        if degree[i] == 0 { isolated_indices.push(i); } else { connected_indices.push(i); }
+    }
+    // stable order for isolated nodes
+    isolated_indices.sort_by(|a, b| node_ids[*a].cmp(&node_ids[*b]));
+
+    let mut result = HashMap::new();
+
+    if !connected_indices.is_empty() {
+        let mut old_to_new: HashMap<usize, usize> = HashMap::new();
+        for (new_i, &old_i) in connected_indices.iter().enumerate() {
+            old_to_new.insert(old_i, new_i);
+        }
+        let mut connected_edges: Vec<(usize, usize)> = Vec::new();
+        for &(a, b) in &edges {
+            if let (Some(&na), Some(&nb)) = (old_to_new.get(&a), old_to_new.get(&b)) {
+                connected_edges.push((na, nb));
+            }
+        }
+        let cn = connected_indices.len();
+        let positions = layout::barnes_hut_layout(
+            cn,
+            &connected_edges,
+            120,    // iterations
+            4500.0, // repulsion
+            0.06,   // attraction
+            45.0,   // ideal length
+            0.8,    // theta
+        );
+        for (new_i, &old_i) in connected_indices.iter().enumerate() {
+            let p = positions[new_i];
+            result.insert(node_ids[old_i].clone(), Position { x: p.x, y: p.y });
+        }
+    }
+
+    if !isolated_indices.is_empty() {
+        // Place isolated (degree 0) nodes in a compact grid, far away near west-south (bottom-left)
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for p in result.values() {
+            min_x = min_x.min(p.x);
+            max_x = max_x.max(p.x);
+            min_y = min_y.min(p.y);
+            max_y = max_y.max(p.y);
+        }
+        if !min_x.is_finite() {
+            min_x = 0.0; max_x = 0.0; min_y = 0.0; max_y = 0.0;
+        }
+        let gap = 45.0;
+        let cols = ((isolated_indices.len() as f64).sqrt().ceil() as usize).max(1);
+        let grid_w = (cols as f64 - 1.0).max(0.0) * gap;
+        let margin = 500.0;
+        let main_w = (max_x - min_x).max(0.0);
+        let start_x = min_x + (main_w - grid_w) / 2.0;
+        let start_y = max_y + margin;
+        for (k, &old_i) in isolated_indices.iter().enumerate() {
+            let col = (k % cols) as f64;
+            let row = (k / cols) as f64;
+            result.insert(node_ids[old_i].clone(), Position {
+                x: start_x + col * gap,
+                y: start_y + row * gap,
+            });
+        }
+    }
+
     result
 }
 
