@@ -67,14 +67,15 @@ function resolveCollisions(g, iterations = 3) {
     const idx = buildSpatialIndex(g, 80)
     for (const id of ids) {
       const a = g.nodes.get(id); if (!a) continue
-      const rA = (a.size || 20) * 1.3
+      // The renderer draws nodes at size * 2.2, so the visual radius is size * 1.1.
+      const rA = (a.size || 20) * 1.1
       const span = rA + 80
       const bbox = { x0: a.x - span, x1: a.x + span, y0: a.y - span, y1: a.y + span }
       const near = querySpatialIndex(idx, bbox)
       for (const other of near) {
         if (other === id) continue
         const b = g.nodes.get(other); if (!b) continue
-        const rB = (b.size || 20) * 1.3
+        const rB = (b.size || 20) * 1.1
         let dx = a.x - b.x, dy = a.y - b.y
         let dist = Math.hypot(dx, dy)
         const minDist = rA + rB + 6
@@ -118,6 +119,7 @@ export default function GraphView({
   const stateRef = useRef({ hovered: null, selected: null, selectedNeighbors: new Set(), hoveredNeighbors: new Set() })
   const spatialRef = useRef(null)
   const imageCacheRef = useRef(new Map())
+  const fittedRef = useRef(false)
   const rafRef = useRef(0)
   const dragRef = useRef(null)
   const scheduleRef = useRef(null)
@@ -151,7 +153,8 @@ export default function GraphView({
     const g = { nodes: new Map(), edges: [] }
     const pos = positions || {}
     for (const n of srcNodes) {
-      const p = pos[n.id]
+      // Backend layout keys persons by uid, the graph prefixes them with `p:`.
+      const p = pos[n.id] || (n.contactId ? pos[n.contactId] : undefined)
       g.nodes.set(n.id, {
         ...n,
         x: p ? p.x : (Math.random()-0.5)*1000,
@@ -272,7 +275,9 @@ export default function GraphView({
         return true
       }
       const tags = attr.tags || []
-      const tagHidden = tags.some(t => { let cur=t; while(cur && g.nodes.has(cur)){ if(hiddenCats.has(cur)) return true; cur=g.nodes.get(cur).parent } return false })
+      const isTagHidden = t => { let cur=t; while(cur && g.nodes.has(cur)){ if(hiddenCats.has(cur)) return true; cur=g.nodes.get(cur).parent } return false }
+      const onlyWhenAllHidden = !!f.hidePersonWhenAllCategoriesHidden
+      const tagHidden = tags.length > 0 && (onlyWhenAllHidden ? tags.every(isTagHidden) : tags.some(isTagHidden))
       if (tagHidden) return false
       if (collapse && tags.length) return false
       return true
@@ -351,7 +356,7 @@ export default function GraphView({
         } else if (focusId && !focusNeighbors.has(id)) {
           color = hexToRgba(dark?'#2a3442':'#d7dee7',0.8); labelVisible=false
         }
-        if (cam.ratio > 2.3 && attr.kind==='person' && !matchSearch && !(focusId && focusNeighbors.has(id))) continue
+        if (cam.ratio > 6.0 && attr.kind==='person' && !matchSearch && !(focusId && focusNeighbors.has(id))) continue
         if (cam.ratio > 1.4) labelVisible = false
         if (matchSearch) { color = hexToRgba('#7dd87d',1) }
         if (id === state.hovered) { size *= 1.3; }
@@ -384,19 +389,16 @@ export default function GraphView({
       const w = overlay.width, h = overlay.height
       ctx.clearRect(0,0,w,h)
       const ratio = cam.ratio
-      const showByZoom = ratio < 0.45
       const sel = state.selected, hov = state.hovered
       let drawn = 0
       for (const id of candidates) {
-        if (drawn >= 200) break
         const attr = g.nodes.get(id); if (!attr || attr.kind!=='person') continue
         const photo = attr.photo || attr.contact?.photo; if (!photo) continue
-        const isFocus = id===sel || id===hov
-        if (!isFocus && !showByZoom) continue
         const sx = ((attr.x - cam.x) / ratio) + w/2
         const sy = ((attr.y - cam.y) / ratio) + h/2
-        if (sx<-60||sy<-60||sx>w+60||sy>h+60) continue
-        const r2 = Math.max(6, (attr.size * 1.1) / ratio)
+        const r2 = Math.max(2, (attr.size * 1.1) / ratio)
+        if (sx < -r2-10 || sy < -r2-10 || sx > w+r2+10 || sy > h+r2+10) continue
+        if (drawn >= 3000) continue
         let img = imageCacheRef.current.get(photo)
         if (!img) { img=new Image(); img.crossOrigin='anonymous'; img.src=photo; imageCacheRef.current.set(photo,img); img.onload=schedule; continue }
         if (!img.complete||!img.naturalWidth) continue
@@ -404,12 +406,9 @@ export default function GraphView({
         const iw=img.naturalWidth, ih=img.naturalHeight, side=Math.min(iw,ih)
         ctx.drawImage(img,(iw-side)/2,(ih-side)/2,side,side,sx-r2,sy-r2,r2*2,r2*2)
         ctx.restore()
-        ctx.strokeStyle = (id===sel||id===hov)?'#ffd166':'rgba(255,255,255,0.35)'
-        ctx.lineWidth = (id===sel||id===hov)?3:1.5
-        ctx.strokeRect(sx-r2,sy-r2,r2*2,r2*2)
         drawn++
       }
-      // Selection/neighbor highlight boxes
+      // Node borders: selected/related yellow, default subtle
       const focusId = sel || hov
       const neighbors = sel ? (stateRef.current.selectedNeighbors || new Set()) : (hov ? (stateRef.current.hoveredNeighbors || new Set()) : new Set())
       for (const id of candidates) {
@@ -417,25 +416,21 @@ export default function GraphView({
         if (!nodeVisible(id, attr)) continue
         const sx = ((attr.x - cam.x) / ratio) + w/2
         const sy = ((attr.y - cam.y) / ratio) + h/2
-        if (sx<-100||sy<-100||sx>w+100||sy>h+100) continue
-        const r2 = Math.max(6, (attr.size * 1.1) / ratio)
-        if (id === sel) {
-          ctx.strokeStyle = '#ffd166'
-          ctx.lineWidth = 3
-          if (isCategoryKind(attr.kind)) { ctx.beginPath(); ctx.arc(sx, sy, r2+3, 0, Math.PI*2); ctx.stroke() }
-          else ctx.strokeRect(sx-r2-3, sy-r2-3, (r2+3)*2, (r2+3)*2)
-        } else if (focusId && neighbors.has(id)) {
-          ctx.strokeStyle = 'rgba(255,209,102,0.7)'
-          ctx.lineWidth = 2
-          if (isCategoryKind(attr.kind)) { ctx.beginPath(); ctx.arc(sx, sy, r2+2, 0, Math.PI*2); ctx.stroke() }
-          else ctx.strokeRect(sx-r2-2, sy-r2-2, (r2+2)*2, (r2+2)*2)
-        }
+        const r2 = Math.max(2, (attr.size * 1.1) / ratio)
+        if (sx < -r2-10 || sy < -r2-10 || sx > w+r2+10 || sy > h+r2+10) continue
+        const isSel = id === sel
+        const isRel = focusId && neighbors.has(id)
+        if (isSel) { ctx.strokeStyle = '#ffd166'; ctx.lineWidth = Math.max(2, r2 * 0.12); }
+        else if (isRel) { ctx.strokeStyle = '#ffd166'; ctx.lineWidth = Math.max(1.5, r2 * 0.08); }
+        else { ctx.strokeStyle = 'rgba(255,255,255,0.18)'; ctx.lineWidth = Math.max(1, r2 * 0.04); }
+        if (isCategoryKind(attr.kind)) { ctx.beginPath(); ctx.arc(sx, sy, r2, 0, Math.PI*2); ctx.stroke() }
+        else ctx.strokeRect(sx-r2, sy-r2, r2*2, r2*2)
       }
 
-      // Labels centered in box
+      // Labels below node box
       const q = String(searchRef.current || '').trim().toLowerCase()
       ctx.textAlign = 'center'
-      ctx.textBaseline = 'middle'
+      ctx.textBaseline = 'top'
       for (const id of candidates) {
         const attr = g.nodes.get(id); if (!attr) continue
         if (!nodeVisible(id, attr)) continue
@@ -449,15 +444,20 @@ export default function GraphView({
         if (sx<-120||sy<-120||sx>w+120||sy>h+120) continue
         const r2 = Math.max(6, (attr.size * 1.1) / ratio)
         const label = String(attr.label || attr.name || '')
-        const maxChars = Math.max(3, Math.floor((r2*1.8) / 7))
+        const maxChars = Math.max(4, Math.floor((r2*2.5) / 7))
         const text = label.length > maxChars ? label.slice(0, maxChars-1) + '…' : label
-        const fontSize = Math.max(9, Math.min(12, r2*0.7))
+        const fontSize = Math.max(9, Math.min(12, r2*0.55))
+        const ly = sy + r2 + 4
         ctx.font = `${fontSize}px Inter, Segoe UI, sans-serif`
-        ctx.fillStyle = (id===sel) ? '#1a2330' : '#ffffff'
-        ctx.strokeStyle = 'rgba(0,0,0,0.35)'
+        const tw = ctx.measureText(text).width
+        const padX = 4, padY = 2
+        ctx.fillStyle = 'rgba(0,0,0,0.45)'
+        ctx.fillRect(sx - tw/2 - padX, ly - padY, tw + padX*2, fontSize + padY*2)
+        ctx.fillStyle = (id===sel) ? '#ffd166' : '#ffffff'
+        ctx.strokeStyle = 'rgba(0,0,0,0.6)'
         ctx.lineWidth = 2
-        ctx.strokeText(text, sx, sy)
-        ctx.fillText(text, sx, sy)
+        ctx.strokeText(text, sx, ly)
+        ctx.fillText(text, sx, ly)
       }
     }
 
@@ -580,8 +580,17 @@ export default function GraphView({
   useEffect(() => {
     const g = graphRef.current; if (!g || !positions) return
     let changed=0
-    for (const [id,p] of Object.entries(positions)) { const n=g.nodes.get(id); if(n && p){ n.x=p.x; n.y=p.y; changed++ } }
-    if (changed) { resolveCollisions(g, 4); spatialRef.current = buildSpatialIndex(g); scheduleRef.current?.() }
+    for (const [id, n] of g.nodes) {
+      const p = positions[id] || (n.contactId ? positions[n.contactId] : undefined)
+      if (n && p) { n.x=p.x; n.y=p.y; changed++ }
+    }
+    if (changed) {
+      resolveCollisions(g, 4)
+      spatialRef.current = buildSpatialIndex(g)
+      // Layout arrives after the first render (chunked load), so refit once.
+      if (!fittedRef.current) { fittedRef.current = true; actionsRef?.current?.fit() }
+      scheduleRef.current?.()
+    }
   }, [positions])
 
   // selection/search/filter/focus updates

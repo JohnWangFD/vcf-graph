@@ -2,7 +2,7 @@ import { useRef } from 'react'
 
 export default function Sidebar ({
   stats, categories, filters,
-  onToggleCategory, onCollapseChange,
+  onToggleCategory, onDisableAllCategories, onEnableAllCategories, onCollapseChange, onHidePersonWhenAllCategoriesHiddenChange,
   search, onSearchChange,
   onRelayout, onFit, onReload, hasData, error, loading
 }) {
@@ -50,6 +50,14 @@ export default function Sidebar ({
           />
           Collapse categories
         </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={!!filters.hidePersonWhenAllCategoriesHidden}
+            onChange={e => onHidePersonWhenAllCategoriesHiddenChange(e.target.checked)}
+          />
+          Hide person only when all categories hidden
+        </label>
         <div className="btn-row">
           <button className="btn" onClick={onRelayout} disabled={!hasData}>Re-layout</button>
           <button className="btn" onClick={onFit} disabled={!hasData}>Fit view</button>
@@ -58,6 +66,10 @@ export default function Sidebar ({
 
       <section>
         <h2>Categories <span className="soft">({categories.length})</span></h2>
+        <div className="btn-row">
+          <button className="btn" onClick={onDisableAllCategories} disabled={!categories.length || filters.hiddenCategories.length === categories.length}>Disable all</button>
+          <button className="btn" onClick={onEnableAllCategories} disabled={!filters.hiddenCategories.length}>Enable all</button>
+        </div>
         <div className="chip-row">
           {categories.map(c => (
             <button

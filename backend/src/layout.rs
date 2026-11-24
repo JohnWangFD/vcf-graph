@@ -127,11 +127,9 @@ impl QuadNode {
 
 pub fn barnes_hut_layout(
     n: usize,
-    edges: &[(usize, usize)],
+    edges: &[(usize, usize, f64, f64)], // (a,b,ideal_length,attraction)
     iterations: usize,
     repulsion: f64,
-    attraction: f64,
-    ideal_length: f64,
     theta: f64,
 ) -> Vec<Vec2> {
     // Initialize positions in a circle
@@ -175,7 +173,7 @@ pub fn barnes_hut_layout(
         }
 
         // Attraction along edges
-        for &(a, b) in edges {
+        for &(a, b, ideal_length, attraction) in edges {
             let d = positions[b].sub(&positions[a]);
             let dist = d.len().max(1.0);
             let force_mag = attraction * (dist - ideal_length);

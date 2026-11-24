@@ -1,4 +1,6 @@
+#[allow(dead_code)]
 mod layout;
+mod community;
 
 use hyper::service::{make_service_fn, service_fn};
 use hyper::{Body, Method, Request, Response, Server, StatusCode};
@@ -378,8 +380,55 @@ fn save_positions_cache(hash: &str, positions: &HashMap<String, Position>) {
     }
 }
 
+// Place `count` items in concentric rings, returning offsets relative to a center.
+// Items on a ring are spaced roughly `spacing` apart; new rings start at `start_radius`.
+fn ring_offsets(count: usize, start_radius: f64, spacing: f64) -> Vec<(f64, f64)> {
+    let mut out: Vec<(f64, f64)> = Vec::with_capacity(count);
+    if count == 0 { return out; }
+    let mut placed = 0usize;
+    let mut ring = 0usize;
+    while placed < count && ring < 1000 {
+        let r = start_radius + ring as f64 * spacing;
+        let cap = if r <= 1.0 { 1 } else { ((2.0 * std::f64::consts::PI * r / spacing).floor() as usize).max(1) };
+        let n = (count - placed).min(cap);
+        let phase = ring as f64 * 0.5;
+        for k in 0..n {
+            let angle = 2.0 * std::f64::consts::PI * (k as f64) / (n as f64) + phase;
+            out.push((r * angle.cos(), r * angle.sin()));
+        }
+        placed += n;
+        ring += 1;
+    }
+    out
+}
+
+const PERSON_R: f64 = 22.0;   // renderer draws nodes at size * 2.2 -> radius = size * 1.1
+const CAT_R: f64 = 48.4;
+const SUB_R: f64 = 37.4;
+const SUB2_R: f64 = 28.6;
+const NODE_GAP: f64 = 6.0;
+const CAT_IDEAL: f64 = 112.0;     // co-occurring categories sit this close
+const PERSON_IDEAL: f64 = 78.0;   // person center to its category center
+const HIER_W: f64 = 0.35;
+const CAT_RESOLUTION: f64 = 0.5;
+
+// Mirrors the frontend's splitCategory(): trim dot-separated parts, drop empties.
+fn category_parts(cat: &str) -> Vec<&str> {
+    cat.split('.').map(|s| s.trim()).filter(|s| !s.is_empty()).collect()
+}
+
+// Mirrors the frontend's category ids: cat:l1, sub:l1.l2, sub2:l1.l2.l3.
+fn category_chain(parts: &[&str]) -> Vec<String> {
+    let mut out = Vec::with_capacity(3);
+    if parts.is_empty() { return out; }
+    out.push(format!("cat:{}", parts[0]));
+    if parts.len() >= 2 { out.push(format!("sub:{}.{}", parts[0], parts[1])); }
+    if parts.len() >= 3 { out.push(format!("sub2:{}.{}.{}", parts[0], parts[1], parts[2])); }
+    out
+}
+
 fn compute_layout(db: &HashMap<String, Contact>) -> HashMap<String, Position> {
-    // Build node list: persons + categories
+    // Build node list: persons + categories (ids identical to the frontend)
     let mut node_ids: Vec<String> = Vec::new();
     let mut id_to_idx: HashMap<String, usize> = HashMap::new();
     for c in db.values() {
@@ -388,61 +437,34 @@ fn compute_layout(db: &HashMap<String, Contact>) -> HashMap<String, Position> {
             node_ids.push(c.uid.clone());
         }
         for cat in &c.categories {
-            // build category hierarchy
-            let parts: Vec<&str> = cat.split('.').collect();
-            // level 1
-            let l1 = format!("cat:{}", parts[0]);
-            if !id_to_idx.contains_key(&l1) {
-                id_to_idx.insert(l1.clone(), node_ids.len());
-                node_ids.push(l1.clone());
-            }
-            if parts.len() >= 2 {
-                let l2 = format!("sub:{}.{}", parts[0], parts[1]);
-                if !id_to_idx.contains_key(&l2) {
-                    id_to_idx.insert(l2.clone(), node_ids.len());
-                    node_ids.push(l2.clone());
-                }
-            }
-            if parts.len() >= 3 {
-                let l3 = format!("sub2:{}.{}.{}", parts[0], parts[1], parts[2]);
-                if !id_to_idx.contains_key(&l3) {
-                    id_to_idx.insert(l3.clone(), node_ids.len());
-                    node_ids.push(l3.clone());
+            let parts = category_parts(cat);
+            if parts.is_empty() { continue; }
+            for id in category_chain(&parts) {
+                if !id_to_idx.contains_key(&id) {
+                    id_to_idx.insert(id.clone(), node_ids.len());
+                    node_ids.push(id);
                 }
             }
         }
     }
 
     let n = node_ids.len();
-    // Build edges: person -> leaf category
-    let mut edges: Vec<(usize, usize)> = Vec::new();
+    // Build edges: person -> leaf category (member=true), hierarchy (member=false)
+    let mut edges: Vec<(usize, usize, bool)> = Vec::new();
     for c in db.values() {
         let p_idx = id_to_idx[&c.uid];
         for cat in &c.categories {
-            let parts: Vec<&str> = cat.split('.').collect();
-            let leaf = if parts.len() >= 3 {
-                format!("sub2:{}.{}.{}", parts[0], parts[1], parts[2])
-            } else if parts.len() >= 2 {
-                format!("sub:{}.{}", parts[0], parts[1])
-            } else {
-                format!("cat:{}", parts[0])
-            };
-            if let Some(&c_idx) = id_to_idx.get(&leaf) {
-                edges.push((p_idx, c_idx));
-            }
-            // also connect category levels
-            let l1 = format!("cat:{}", parts[0]);
-            if parts.len() >= 2 {
-                let l2 = format!("sub:{}.{}", parts[0], parts[1]);
-                if let (Some(&a), Some(&b)) = (id_to_idx.get(&l1), id_to_idx.get(&l2)) {
-                    edges.push((a, b));
+            let parts = category_parts(cat);
+            if parts.is_empty() { continue; }
+            let chain = category_chain(&parts);
+            if let Some(leaf) = chain.last() {
+                if let Some(&c_idx) = id_to_idx.get(leaf) {
+                    edges.push((p_idx, c_idx, true));
                 }
             }
-            if parts.len() >= 3 {
-                let l2 = format!("sub:{}.{}", parts[0], parts[1]);
-                let l3 = format!("sub2:{}.{}.{}", parts[0], parts[1], parts[2]);
-                if let (Some(&a), Some(&b)) = (id_to_idx.get(&l2), id_to_idx.get(&l3)) {
-                    edges.push((a, b));
+            for pair in chain.windows(2) {
+                if let (Some(&a), Some(&b)) = (id_to_idx.get(&pair[0]), id_to_idx.get(&pair[1])) {
+                    edges.push((a, b, false));
                 }
             }
         }
@@ -450,7 +472,7 @@ fn compute_layout(db: &HashMap<String, Contact>) -> HashMap<String, Position> {
 
     // Detect isolated nodes (degree 0) and lay them out separately
     let mut degree = vec![0usize; n];
-    for &(a, b) in &edges {
+    for &(a, b, _) in &edges {
         if a < n { degree[a] += 1; }
         if b < n { degree[b] += 1; }
     }
@@ -470,25 +492,476 @@ fn compute_layout(db: &HashMap<String, Contact>) -> HashMap<String, Position> {
         for (new_i, &old_i) in connected_indices.iter().enumerate() {
             old_to_new.insert(old_i, new_i);
         }
-        let mut connected_edges: Vec<(usize, usize)> = Vec::new();
-        for &(a, b) in &edges {
+        let cn = connected_indices.len();
+
+        // Node radii. The renderer treats `size` as a point diameter, so radius = size / 2.
+        let radius: Vec<f64> = (0..cn).map(|i| {
+            let id = &node_ids[connected_indices[i]];
+            if id.starts_with("sub2:") { SUB2_R }
+            else if id.starts_with("sub:") { SUB_R }
+            else if id.starts_with("cat:") { CAT_R }
+            else { PERSON_R }
+        }).collect();
+        let is_cat: Vec<bool> = (0..cn).map(|i| {
+            let id = &node_ids[connected_indices[i]];
+            id.starts_with("cat:") || id.starts_with("sub:") || id.starts_with("sub2:")
+        }).collect();
+        let cat_nodes: Vec<usize> = (0..cn).filter(|&i| is_cat[i]).collect();
+        let mut cat_local: HashMap<usize, usize> = HashMap::new();
+        for (li, &ni) in cat_nodes.iter().enumerate() { cat_local.insert(ni, li); }
+
+        // Person -> leaf categories.
+        let mut person_cats: Vec<Vec<usize>> = vec![Vec::new(); cn];
+        for &(a, b, is_member) in &edges {
+            if !is_member { continue; }
             if let (Some(&na), Some(&nb)) = (old_to_new.get(&a), old_to_new.get(&b)) {
-                connected_edges.push((na, nb));
+                if is_cat[nb] { person_cats[na].push(nb); }
             }
         }
-        let cn = connected_indices.len();
-        let positions = layout::barnes_hut_layout(
+        for v in &mut person_cats { v.sort(); v.dedup(); }
+
+        // Single-category members per category (used for ring radius and cluster size).
+        let mut cat_persons: HashMap<usize, Vec<usize>> = HashMap::new();
+        for pid in 0..cn {
+            if is_cat[pid] { continue; }
+            if person_cats[pid].len() == 1 {
+                cat_persons.entry(person_cats[pid][0]).or_default().push(pid);
+            }
+        }
+        for persons in cat_persons.values_mut() { persons.sort(); }
+
+        // ---- Category co-membership graph ----
+        // Categories sharing persons attract each other; cos weight = shared / sqrt(deg_a*deg_b)
+        // keeps hub categories (church, sport, ...) from dominating.
+        let mut deg: HashMap<usize, f64> = HashMap::new();
+        for cats in &person_cats {
+            for &c in cats { *deg.entry(cat_local[&c]).or_insert(0.0) += 1.0; }
+        }
+        let mut shared: HashMap<(usize, usize), f64> = HashMap::new();
+        for cats in &person_cats {
+            for i in 0..cats.len() {
+                for j in (i + 1)..cats.len() {
+                    let a = cat_local[&cats[i]];
+                    let b = cat_local[&cats[j]];
+                    let key = if a < b { (a, b) } else { (b, a) };
+                    *shared.entry(key).or_insert(0.0) += 1.0;
+                }
+            }
+        }
+        // (a, b, weight, is_hierarchy)
+        let mut cat_edges: Vec<(usize, usize, f64, bool)> = Vec::with_capacity(shared.len());
+        for (&(a, b), &n_shared) in &shared {
+            let da = deg.get(&a).copied().unwrap_or(1.0).max(1.0);
+            let db = deg.get(&b).copied().unwrap_or(1.0).max(1.0);
+            // Overlap coefficient: a rare category tightly links to a hub that shares its people.
+            cat_edges.push((a, b, n_shared / da.min(db), false));
+        }
+        for &(a, b, is_member) in &edges {
+            if is_member { continue; }
+            if let (Some(&na), Some(&nb)) = (old_to_new.get(&a), old_to_new.get(&b)) {
+                if let (Some(&la), Some(&lb)) = (cat_local.get(&na), cat_local.get(&nb)) {
+                    cat_edges.push((la, lb, HIER_W, true));
+                }
+            }
+        }
+        let leiden_edges: Vec<(usize, usize, f64)> =
+            cat_edges.iter().map(|&(a, b, w, _)| (a, b, w)).collect();
+
+        // ---- Cluster categories, not persons ----
+        // Grouping categories by co-membership is what keeps every person next to its own
+        // categories; clustering the full bipartite graph cuts member edges instead.
+        let cat_resolution: f64 = std::env::var("VCF_CAT_RESOLUTION")
+            .ok().and_then(|v| v.parse().ok()).unwrap_or(CAT_RESOLUTION);
+        // Never let one merged cluster swallow the graph, but keep clusters big enough that
+        // each person's categories usually land inside a single one.
+        let cluster_cap: usize = std::env::var("VCF_CLUSTER_CAP")
+            .ok().and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| (cat_nodes.len() / 10).max(40));
+        let mut cat_communities: Vec<usize> = if cat_nodes.is_empty() {
+            Vec::new()
+        } else {
+            community::leiden(cat_nodes.len(), &leiden_edges, cat_resolution)
+        };
+
+        // ---- Merge clusters that split a person's categories ----
+        // Leiden optimizes modularity, which can put two categories of the same person in
+        // different clusters. Merge greedily by "cross pairs that become co-located", with a
+        // size cap so hub categories do not collapse the whole graph into one blob.
+        if !cat_nodes.is_empty() {
+            let mut sizes: HashMap<usize, usize> = HashMap::new();
+            for &c in &cat_communities { *sizes.entry(c).or_insert(0) += 1; }
+            let cap = cluster_cap;
+            for _ in 0..cat_nodes.len() {
+                let mut gain: HashMap<(usize, usize), f64> = HashMap::new();
+                for cats in &person_cats {
+                    if cats.len() < 2 { continue; }
+                    let mut counts: HashMap<usize, usize> = HashMap::new();
+                    for &c in cats {
+                        if let Some(&li) = cat_local.get(&c) {
+                            *counts.entry(cat_communities[li]).or_insert(0) += 1;
+                        }
+                    }
+                    let items: Vec<(usize, usize)> = counts.into_iter().collect();
+                    for i in 0..items.len() {
+                        for j in (i + 1)..items.len() {
+                            let (a, ca) = items[i];
+                            let (b, cb) = items[j];
+                            let key = if a < b { (a, b) } else { (b, a) };
+                            *gain.entry(key).or_insert(0.0) += (ca * cb) as f64;
+                        }
+                    }
+                }
+                // Deterministic order: highest gain first, then lowest cluster ids.
+                let mut ranked: Vec<((usize, usize), f64)> = gain.into_iter().collect();
+                ranked.sort_by(|x, y| {
+                    y.1.partial_cmp(&x.1)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then(x.0.cmp(&y.0))
+                });
+                let mut best: Option<((usize, usize), f64)> = None;
+                for (key, g) in ranked {
+                    let (a, b) = key;
+                    let sa = sizes.get(&a).copied().unwrap_or(0);
+                    let sb = sizes.get(&b).copied().unwrap_or(0);
+                    if sa + sb > cap { continue; }
+                    best = Some((key, g));
+                    break;
+                }
+                let Some(((a, b), g)) = best else { break };
+                if g < 1.0 { break; }
+                for c in cat_communities.iter_mut() { if *c == b { *c = a; } }
+                let sb = sizes.get(&b).copied().unwrap_or(0);
+                *sizes.entry(a).or_insert(0) += sb;
+                sizes.insert(b, 0);
+            }
+        }
+
+        let mut comm_cat_idx: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (li, &cid) in cat_communities.iter().enumerate() {
+            comm_cat_idx.entry(cid).or_default().push(li);
+        }
+        let mut comm_list: Vec<(usize, Vec<usize>)> = comm_cat_idx.into_iter().collect();
+        comm_list.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+
+        // Springs per community, re-indexed to local positions inside the community.
+        let mut local_of: HashMap<usize, usize> = HashMap::new();
+        for (_cid, locals) in &comm_list {
+            for (k, &li) in locals.iter().enumerate() { local_of.insert(li, k); }
+        }
+        let mut comm_edges: HashMap<usize, Vec<(usize, usize, f64, bool)>> = HashMap::new();
+        for &(a, b, w, hier) in &cat_edges {
+            if cat_communities[a] == cat_communities[b] {
+                comm_edges.entry(cat_communities[a]).or_default()
+                    .push((local_of[&a], local_of[&b], w, hier));
+            }
+        }
+
+        // ---- Local layout of each category cluster ----
+        let mut cat_local_pos: Vec<Position> = vec![Position { x: 0.0, y: 0.0 }; cat_nodes.len()];
+        let mut comm_radius: HashMap<usize, f64> = HashMap::new();
+        for (cid, locals) in &comm_list {
+            let k = locals.len();
+            let offsets = ring_offsets(k, 0.0, CAT_IDEAL);
+            for (li, (ox, oy)) in locals.iter().zip(offsets) {
+                cat_local_pos[*li] = Position { x: ox, y: oy };
+            }
+            let springs = comm_edges.get(cid).cloned().unwrap_or_default();
+            for _ in 0..90 {
+                for i in 0..k {
+                    for j in (i + 1)..k {
+                        let ra = radius[cat_nodes[locals[i]]];
+                        let rb = radius[cat_nodes[locals[j]]];
+                        let min_d = ra + rb + 10.0;
+                        let target = min_d * 1.05;
+                        let ax = cat_local_pos[locals[i]].x;
+                        let ay = cat_local_pos[locals[i]].y;
+                        let bx = cat_local_pos[locals[j]].x;
+                        let by = cat_local_pos[locals[j]].y;
+                        let mut dx = ax - bx;
+                        let mut dy = ay - by;
+                        let mut dist = (dx * dx + dy * dy).sqrt();
+                        if dist < 0.001 { dx = 1.0; dy = 0.0; dist = 1.0; }
+                        let push = if dist < min_d {
+                            (min_d - dist) * 0.5
+                        } else if dist < target {
+                            (target - dist) * 0.010
+                        } else { 0.0 };
+                        if push > 0.0 {
+                            let ux = dx / dist;
+                            let uy = dy / dist;
+                            cat_local_pos[locals[i]].x += ux * push;
+                            cat_local_pos[locals[i]].y += uy * push;
+                            cat_local_pos[locals[j]].x -= ux * push;
+                            cat_local_pos[locals[j]].y -= uy * push;
+                        }
+                    }
+                }
+                for &(i, j, w, hier) in &springs {
+                    let ra = radius[cat_nodes[locals[i]]];
+                    let rb = radius[cat_nodes[locals[j]]];
+                    let ideal = if hier { ra + rb + 26.0 } else { CAT_IDEAL.max(ra + rb + 30.0) };
+                    let strength = if hier { 0.16 } else { 0.04 + 0.16 * w.min(1.0) };
+                    let ax = cat_local_pos[locals[i]].x;
+                    let ay = cat_local_pos[locals[i]].y;
+                    let bx = cat_local_pos[locals[j]].x;
+                    let by = cat_local_pos[locals[j]].y;
+                    let mut dx = bx - ax;
+                    let mut dy = by - ay;
+                    let mut dist = (dx * dx + dy * dy).sqrt();
+                    if dist < 0.001 { dx = 1.0; dy = 0.0; dist = 1.0; }
+                    if dist > ideal {
+                        let step = ((dist - ideal) * strength).min(8.0);
+                        let ux = dx / dist;
+                        let uy = dy / dist;
+                        cat_local_pos[locals[i]].x += ux * step * 0.5;
+                        cat_local_pos[locals[i]].y += uy * step * 0.5;
+                        cat_local_pos[locals[j]].x -= ux * step * 0.5;
+                        cat_local_pos[locals[j]].y -= uy * step * 0.5;
+                    }
+                }
+            }
+            // Bounding radius, including rings of single-category members.
+            let mut maxr = 0.0f64;
+            let mut max_cat_r = CAT_R;
+            for &li in locals {
+                let p = &cat_local_pos[li];
+                maxr = maxr.max((p.x * p.x + p.y * p.y).sqrt());
+                max_cat_r = max_cat_r.max(radius[cat_nodes[li]]);
+            }
+            let mut r = maxr + max_cat_r + 8.0;
+            for &li in locals {
+                if let Some(mems) = cat_persons.get(&cat_nodes[li]) {
+                    let m = mems.len() as f64;
+                    r = r.max(PERSON_IDEAL + (2.0 * PERSON_R + NODE_GAP) * m.sqrt() + CAT_R + 8.0);
+                }
+            }
+            comm_radius.insert(*cid, r);
+        }
+
+        // ---- Shelf-pack clusters (large first), centered on the origin ----
+        let mut order: Vec<(usize, f64)> = comm_radius.iter().map(|(&c, &r)| (c, r)).collect();
+        order.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let cluster_gap = 90.0;
+        let total_area: f64 = order.iter().map(|(_, r)| (2.0 * r + cluster_gap).powi(2)).sum();
+        let row_w = (total_area.sqrt() * 1.15).max(800.0);
+        let mut centers: HashMap<usize, (f64, f64)> = HashMap::new();
+        let mut cx = 0.0f64;
+        let mut cy = 0.0f64;
+        let mut row_h = 0.0f64;
+        for (cid, r) in &order {
+            let w = 2.0 * r + cluster_gap;
+            if cx > 0.0 && cx + w > row_w { cx = 0.0; cy += row_h; row_h = 0.0; }
+            centers.insert(*cid, (cx + r + cluster_gap * 0.5, cy + r + cluster_gap * 0.5));
+            cx += w;
+            row_h = row_h.max(w);
+        }
+        let mut minx = f64::INFINITY; let mut maxx = f64::NEG_INFINITY;
+        let mut miny = f64::INFINITY; let mut maxy = f64::NEG_INFINITY;
+        for (cid, r) in &order {
+            let (ccx, ccy) = centers[cid];
+            minx = minx.min(ccx - r); maxx = maxx.max(ccx + r);
+            miny = miny.min(ccy - r); maxy = maxy.max(ccy + r);
+        }
+        let shift_x = if minx.is_finite() { -(minx + maxx) / 2.0 } else { 0.0 };
+        let shift_y = if miny.is_finite() { -(miny + maxy) / 2.0 } else { 0.0 };
+        for (_, (ccx, ccy)) in centers.iter_mut() { *ccx += shift_x; *ccy += shift_y; }
+
+        let mut placed: Vec<Option<Position>> = vec![None; cn];
+        for (cid, locals) in &comm_list {
+            let (ccx, ccy) = centers[cid];
+            for &li in locals {
+                let p = &cat_local_pos[li];
+                placed[cat_nodes[li]] = Some(Position { x: ccx + p.x, y: ccy + p.y });
+            }
+        }
+
+        // ---- Persons: attach each to its rarest category, oriented toward the rest ----
+        // Anchoring on the rarest category avoids piling every person onto hub categories;
+        // rings around the anchor keep persons distributed instead of collapsing to centroids.
+        let mut anchor_persons: HashMap<usize, Vec<usize>> = HashMap::new();
+        for pid in 0..cn {
+            if is_cat[pid] || person_cats[pid].is_empty() { continue; }
+            let anchor = *person_cats[pid].iter().min_by(|a, b| {
+                let da = deg.get(cat_local.get(*a).unwrap()).copied().unwrap_or(0.0);
+                let db = deg.get(cat_local.get(*b).unwrap()).copied().unwrap_or(0.0);
+                da.partial_cmp(&db)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.cmp(b))
+            }).unwrap();
+            anchor_persons.entry(anchor).or_default().push(pid);
+        }
+        for (anchor, mut persons) in anchor_persons {
+            persons.sort();
+            let Some(ap) = placed[anchor].clone() else { continue };
+            let offsets = ring_offsets(
+                persons.len(),
+                PERSON_IDEAL,
+                2.0 * PERSON_R + NODE_GAP,
+            );
+            // Point the ring toward the average direction of everyone's other categories.
+            let mut bx = 0.0;
+            let mut by = 0.0;
+            for &pid in &persons {
+                for &c in &person_cats[pid] {
+                    if c == anchor { continue; }
+                    if let Some(p) = &placed[c] { bx += p.x - ap.x; by += p.y - ap.y; }
+                }
+            }
+            let phase = if bx.abs() + by.abs() > 0.001 { by.atan2(bx) } else { 0.0 };
+            let (cs, sn) = (phase.cos(), phase.sin());
+            for (pid, (ox, oy)) in persons.iter().zip(offsets) {
+                placed[*pid] = Some(Position {
+                    x: ap.x + ox * cs - oy * sn,
+                    y: ap.y + ox * sn + oy * cs,
+                });
+            }
+        }
+
+        // Fallback for anything still unplaced.
+        for i in 0..cn {
+            if placed[i].is_none() {
+                let c = if is_cat[i] { cat_local.get(&i).copied() } else { None };
+                let p = c.and_then(|li| Some(cat_local_pos[li].clone()))
+                    .unwrap_or(Position { x: 0.0, y: 0.0 });
+                placed[i] = Some(p);
+            }
+        }
+
+        // ---- Global relaxation ----
+        // Persons hug their own categories, categories move toward the persons that use them,
+        // co-occurring categories attract, and everything repels before it overlaps.
+        let mut cat_anchor: Vec<Option<(f64, f64)>> = vec![None; cn];
+        for (cid, locals) in &comm_list {
+            let (ccx, ccy) = centers[cid];
+            for &li in locals { cat_anchor[cat_nodes[li]] = Some((ccx, ccy)); }
+        }
+        let cat_edge_nodes: Vec<(usize, usize, f64, bool)> = cat_edges.iter()
+            .map(|&(a, b, w, hier)| (cat_nodes[a], cat_nodes[b], w, hier))
+            .collect();
+
+        let cell = 64.0f64;
+        for _ in 0..70 {
+            let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+            for i in 0..cn {
+                if let Some(p) = &placed[i] {
+                    grid.entry(((p.x / cell).floor() as i64, (p.y / cell).floor() as i64))
+                        .or_default().push(i);
+                }
+            }
+            for a in 0..cn {
+                let Some(pa) = placed[a].clone() else { continue };
+                let gx = (pa.x / cell).floor() as i64;
+                let gy = (pa.y / cell).floor() as i64;
+                for ox in -1..=1 {
+                    for oy in -1..=1 {
+                        let Some(bucket) = grid.get(&(gx + ox, gy + oy)) else { continue };
+                        for &b in bucket {
+                            if b <= a { continue; }
+                            let Some(pb) = placed[b].clone() else { continue };
+                            let mut dx = pa.x - pb.x;
+                            let mut dy = pa.y - pb.y;
+                            let mut dist = (dx * dx + dy * dy).sqrt();
+                            let min_d = radius[a] + radius[b] + NODE_GAP;
+                            if dist < min_d {
+                                if dist < 0.001 { dx = 1.0; dy = 0.0; dist = 1.0; }
+                                let push = (min_d - dist) / dist * 0.5;
+                                if let Some(p) = placed[a].as_mut() { p.x += dx * push; p.y += dy * push; }
+                                if let Some(p) = placed[b].as_mut() { p.x -= dx * push; p.y -= dy * push; }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Person <-> its own categories (both move; categories move less).
+            for pid in 0..cn {
+                if is_cat[pid] { continue; }
+                for &c in &person_cats[pid] {
+                    let (Some(pp), Some(pc)) = (placed[pid].clone(), placed[c].clone()) else { continue };
+                    let dx = pc.x - pp.x;
+                    let dy = pc.y - pp.y;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dist > PERSON_IDEAL && dist > 0.001 {
+                        let over = dist - PERSON_IDEAL;
+                        let ps = (over * 0.16).min(16.0);
+                        let cs = (over * 0.10).min(10.0);
+                        if let Some(p) = placed[pid].as_mut() { p.x += dx / dist * ps; p.y += dy / dist * ps; }
+                        if let Some(p) = placed[c].as_mut() { p.x -= dx / dist * cs; p.y -= dy / dist * cs; }
+                    }
+                }
+            }
+
+            // Categories sharing persons attract.
+            for &(a, b, w, hier) in &cat_edge_nodes {
+                let (Some(pa), Some(pb)) = (placed[a].clone(), placed[b].clone()) else { continue };
+                let ideal = if hier { radius[a] + radius[b] + 34.0 } else { CAT_IDEAL };
+                let dx = pb.x - pa.x;
+                let dy = pb.y - pa.y;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist > ideal && dist > 0.001 {
+                    let strength = if hier { 0.06 } else { 0.01 + 0.04 * w.min(1.0) };
+                    let step = ((dist - ideal) * strength).min(6.0);
+                    if let Some(p) = placed[a].as_mut() { p.x += dx / dist * step * 0.5; p.y += dy / dist * step * 0.5; }
+                    if let Some(p) = placed[b].as_mut() { p.x -= dx / dist * step * 0.5; p.y -= dy / dist * step * 0.5; }
+                }
+            }
+
+            // Weak anchor keeps separate clusters from fully collapsing into each other.
+            for i in 0..cn {
+                if !is_cat[i] { continue; }
+                let Some((ax, ay)) = cat_anchor[i] else { continue };
+                let Some(p) = placed[i].clone() else { continue };
+                if let Some(q) = placed[i].as_mut() { q.x += (ax - p.x) * 0.002; q.y += (ay - p.y) * 0.002; }
+            }
+        }
+
+        // Final pure-repulsion passes: the springs above can leave slight overlaps.
+        for _ in 0..30 {
+            let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+            for i in 0..cn {
+                if let Some(p) = &placed[i] {
+                    grid.entry(((p.x / cell).floor() as i64, (p.y / cell).floor() as i64))
+                        .or_default().push(i);
+                }
+            }
+            for a in 0..cn {
+                let Some(pa) = placed[a].clone() else { continue };
+                let gx = (pa.x / cell).floor() as i64;
+                let gy = (pa.y / cell).floor() as i64;
+                for ox in -1..=1 {
+                    for oy in -1..=1 {
+                        let Some(bucket) = grid.get(&(gx + ox, gy + oy)) else { continue };
+                        for &b in bucket {
+                            if b <= a { continue; }
+                            let Some(pb) = placed[b].clone() else { continue };
+                            let mut dx = pa.x - pb.x;
+                            let mut dy = pa.y - pb.y;
+                            let mut dist = (dx * dx + dy * dy).sqrt();
+                            let min_d = radius[a] + radius[b] + NODE_GAP;
+                            if dist < min_d {
+                                if dist < 0.001 { dx = 1.0; dy = 0.0; dist = 1.0; }
+                                let push = (min_d - dist) / dist * 0.5;
+                                if let Some(p) = placed[a].as_mut() { p.x += dx * push; p.y += dy * push; }
+                                if let Some(p) = placed[b].as_mut() { p.x -= dx * push; p.y -= dy * push; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        eprintln!(
+            "[layout] nodes={} categories={} cat_clusters={} largest_cluster={}",
             cn,
-            &connected_edges,
-            140,    // iterations
-            4200.0, // repulsion
-            0.07,   // attraction
-            30.0,   // ideal length
-            0.8,    // theta
+            cat_nodes.len(),
+            comm_list.len(),
+            comm_list.first().map(|c| c.1.len()).unwrap_or(0)
         );
-        for (new_i, &old_i) in connected_indices.iter().enumerate() {
-            let p = positions[new_i];
-            result.insert(node_ids[old_i].clone(), Position { x: p.x, y: p.y });
+
+        for i in 0..cn {
+            let old_i = connected_indices[i];
+            let p = placed[i].clone().unwrap_or(Position { x: 0.0, y: 0.0 });
+            result.insert(node_ids[old_i].clone(), p);
         }
     }
 

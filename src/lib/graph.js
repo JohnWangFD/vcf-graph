@@ -91,7 +91,7 @@ export function buildGraph (contacts) {
       label: c.nickname ? `${c.fn || c.name} (${c.nickname})` : (c.fn || c.name),
       kind: 'person',
       color: col,
-      photo: c.photo || undefined,
+      photo: c.photo || c.photo_url || undefined,
       contactId,
       tags: c.tagIds,
       standalone: !(c.categories && c.categories.length),

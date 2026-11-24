@@ -5,7 +5,7 @@ import GraphView from './components/GraphView.jsx'
 import Sidebar from './components/Sidebar.jsx'
 import DetailPanel from './components/DetailPanel.jsx'
 
-const EMPTY_FILTERS = { hiddenCategories: [], collapseCategories: false }
+const EMPTY_FILTERS = { hiddenCategories: [], collapseCategories: false, hidePersonWhenAllCategoriesHidden: false }
 
 export default function App () {
   const [contacts, setContacts] = useState([])
@@ -94,13 +94,22 @@ export default function App () {
         : [...f.hiddenCategories, id]
     }))
 
+  const disableAllCategories = () =>
+    setFilters(f => ({ ...f, hiddenCategories: graph.categories.map(c => c.id) }))
+
+  const enableAllCategories = () =>
+    setFilters(f => ({ ...f, hiddenCategories: [] }))
+
   const setCollapse = v => setFilters(f => ({ ...f, collapseCategories: v }))
+  const setHidePersonWhenAllCategoriesHidden = v => setFilters(f => ({ ...f, hidePersonWhenAllCategoriesHidden: v }))
 
   const focusPerson = contact => {
     if (!contact) return
+    const cid = contact.uid || contact.id
+    if (!cid) return
     focusNonce.current += 1
-    setSelected({ kind: 'person', id: 'p:' + contact.id, personId: contact.id })
-    setFocus({ id: 'p:' + contact.id, nonce: focusNonce.current })
+    setSelected({ kind: 'person', id: 'p:' + cid, personId: cid })
+    setFocus({ id: 'p:' + cid, nonce: focusNonce.current })
   }
 
   const onNodeSelect = data => setSelected(data ? { ...data } : null)
@@ -139,7 +148,10 @@ export default function App () {
         categories={graph.categories}
         filters={filters}
         onToggleCategory={toggleCategory}
+        onDisableAllCategories={disableAllCategories}
+        onEnableAllCategories={enableAllCategories}
         onCollapseChange={setCollapse}
+        onHidePersonWhenAllCategoriesHiddenChange={setHidePersonWhenAllCategoriesHidden}
         search={search}
         onSearchChange={setSearch}
         onRelayout={async () => { try { const pos = await recomputeLayout(); setPositions(pos) } catch(e){} ; actionsRef.current?.relayout() }}
