@@ -115,7 +115,7 @@ section h2 .soft { opacity: .7; }
 .dot.person { background: #9AA0A6; border-radius: 2px; }
 .dot.company { background: hsl(30, 68%, 52%); }
 .dot.tag { background: hsl(160, 45%, 46%); }
-.dot.category { background: #4CAF50; border-radius: 50%; }
+.dot.category { background: #8899a6; border-radius: 50%; }
 .filter-list { display: flex; flex-direction: column; max-height: 224px; overflow-y: auto; }
 .filter-list .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .filter-list .count { color: var(--muted); font-size: 11px; }
@@ -289,6 +289,32 @@ section h2 .soft { opacity: .7; }
   color: #fff;
   font-weight: 600;
 }
+
+/* ---------- avatar photo edit ---------- */
+.avatar-stack { position: relative; flex: none; }
+.avatar-edit {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  line-height: 1;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  cursor: pointer;
+  box-shadow: 0 2px 6px rgba(0,0,0,.35);
+}
+.avatar-edit:hover { border-color: var(--accent); }
+.avatar-edit:disabled { opacity: .6; cursor: default; }
+.avatar-file { display: none; }
+.photo-error { color: var(--danger); font-size: 11.5px; margin: -6px 0 10px; }
 .kv { margin: 10px 0; }
 .kv h4 {
   margin: 0 0 5px;
@@ -348,20 +374,21 @@ section h2 .soft { opacity: .7; }
   background: color-mix(in srgb, var(--panel) 98%, transparent);
   border: 1px solid var(--border);
   border-radius: 10px;
-  padding: 10px 12px;
-  max-width: 260px;
+  padding: 12px 14px;
+  max-width: 300px;
   pointer-events: none;
   box-shadow: 0 8px 24px rgba(0,0,0,.4);
   font-size: 12.5px;
 }
 .hover-card .hc-photo {
-  width: 40px; height: 40px; border-radius: 50%; object-fit: cover;
-  float: left; margin-right: 10px; border: 1px solid var(--border);
+  width: 120px; height: 120px; border-radius: 2px; object-fit: cover;
+  display: block; margin: 0 0 10px; border: 1px solid var(--border);
+  background: var(--panel-2);
 }
-.hover-card .hc-name { font-weight: 600; font-size: 13.5px; margin-bottom: 2px; }
-.hover-card .hc-sub { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
-.hover-card .hc-line { font-size: 12px; color: var(--text); }
-.hover-card .hc-tags { margin-top: 6px; color: var(--accent); font-size: 11.5px; }
+.hover-card .hc-name { font-weight: 600; font-size: 15px; margin-bottom: 3px; }
+.hover-card .hc-sub { color: var(--muted); font-size: 12.5px; margin-bottom: 6px; }
+.hover-card .hc-line { font-size: 12.5px; color: var(--text); word-break: break-word; }
+.hover-card .hc-tags { margin-top: 7px; color: var(--accent); font-size: 11.5px; }
 
 /* ---------- editing ---------- */
 .edit-form { display: flex; flex-direction: column; gap: 8px; }

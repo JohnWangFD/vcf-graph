@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { fetchContact } from '../lib/api.js'
+import { fileToSquareJpeg } from '../lib/image.js'
 
 function Avatar ({ contact, size = 48 }) {
   if (contact.photo) {
@@ -39,30 +40,39 @@ async function copyToClipboard (text) {
   }
 }
 
-export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, onSave, onCreateUid, saving }) {
+export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, onSave, onSavePhoto, onCreateUid, saving }) {
   const [draft, setDraft] = useState(null)
   const [editing, setEditing] = useState(false)
   const [uidCopied, setUidCopied] = useState(false)
   const [uidBusy, setUidBusy] = useState(false)
   const [uidError, setUidError] = useState('')
+  const [photoBusy, setPhotoBusy] = useState(false)
+  const [photoError, setPhotoError] = useState('')
   const uidTimer = useRef(null)
+  const photoInputRef = useRef(null)
+  const lastPersonRef = useRef(null)
 
   useEffect(() => {
     let cancelled = false
-    if (selected?.kind === 'person') {
-      const c = graph.contactById.get(selected.personId)
+    const personId = selected?.kind === 'person' ? selected.personId : null
+    // The graph object is rebuilt whenever contacts change (e.g. after a photo
+    // save). Only reload the draft when a *different* person is selected, so
+    // an in-progress edit is not reset.
+    const changed = lastPersonRef.current !== personId
+    lastPersonRef.current = personId
+    if (personId) {
+      if (!changed) return
+      const c = graph.contactById.get(personId)
       setDraft(c ? { ...c, categories: [...(c.categories || [])] } : null)
       setEditing(false)
       // fetch full contact details (D3: compact graph may not have all fields)
-      fetchContact(selected.personId).then(full => {
+      fetchContact(personId).then(full => {
         if (cancelled) return
         setDraft(prev => ({ ...(prev || {}), ...full, categories: [...(full.categories || [])] }))
       }).catch(() => {})
-    } else if (selected?.kind === 'category' || selected?.kind === 'subcategory' || selected?.kind === 'subsubcategory') {
-      setDraft(null)
-      setEditing(false)
     } else {
       setDraft(null)
+      setEditing(false)
     }
     return () => { cancelled = true }
   }, [selected, graph])
@@ -70,9 +80,39 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
   useEffect(() => {
     setUidCopied(false)
     setUidError('')
+    setPhotoError('')
+    setPhotoBusy(false)
   }, [selected?.personId])
 
   useEffect(() => () => { if (uidTimer.current) clearTimeout(uidTimer.current) }, [])
+
+  // Picks a file, converts it to 400x400 JPEG locally, then saves just the
+  // PHOTO line. The saved card is merged into the draft so a later Save of
+  // other fields cannot send the previous photo back.
+  const handlePhotoPick = async (event) => {
+    const input = event.target
+    const file = input.files?.[0]
+    if (!file) return
+    if (!onSavePhoto || !draft?.uid) {
+      input.value = ''
+      setPhotoError('Cannot update photo')
+      return
+    }
+    setPhotoError('')
+    setPhotoBusy(true)
+    try {
+      const photo = await fileToSquareJpeg(file)
+      const saved = await onSavePhoto(draft.uid || draft.id, photo)
+      setDraft(d => ({ ...d, ...saved, categories: [...(saved.categories || [])] }))
+    } catch (err) {
+      setPhotoError(err.message || 'Photo update failed')
+    } finally {
+      setPhotoBusy(false)
+      // Reset only after the file has been read: clearing the input too early
+      // releases the underlying file and makes it unreadable.
+      input.value = ''
+    }
+  }
 
   const handleUidClick = async () => {
     if (uidBusy) return
@@ -161,7 +201,30 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
       </header>
 
       <div className="person-head">
-        <Avatar contact={draft} size={48} />
+        <div className="avatar-stack">
+          <Avatar contact={draft} size={48} />
+          {editing && (
+            <>
+              <button
+                type="button"
+                className="avatar-edit"
+                onClick={() => photoInputRef.current?.click()}
+                disabled={photoBusy}
+                title="Change photo — converted to a 400×400 JPEG"
+                aria-label="Change photo"
+              >
+                {photoBusy ? '…' : '📷'}
+              </button>
+              <input
+                ref={photoInputRef}
+                type="file"
+                accept="image/*"
+                className="avatar-file"
+                onChange={handlePhotoPick}
+              />
+            </>
+          )}
+        </div>
         <div style={{ flex: 1 }}>
           {editing ? (
             <input className="edit-input" value={draft.name} onChange={e => update('name', e.target.value)} placeholder="Name" />
@@ -197,6 +260,8 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
         {uidCopied && <span className="uid-note">Copied</span>}
         {uidError && <span className="uid-note error">{uidError}</span>}
       </div>
+
+      {photoError && <div className="photo-error">{photoError}</div>}
 
       {!editing && (
         <div className="btn-row" style={{ marginBottom: 12 }}>

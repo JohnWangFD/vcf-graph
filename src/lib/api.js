@@ -54,6 +54,25 @@ export async function createUid(id) {
   return r.json()
 }
 
+// Replaces the photo; the backend only rewrites the PHOTO line of the vCard.
+export async function savePhoto(id, photo) {
+  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/photo`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ b64: photo.b64, type: photo.type })
+  })
+  if (!r.ok) throw new Error('HTTP ' + r.status)
+  return r.json()
+}
+
+export async function deletePhoto(id) {
+  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/photo`, {
+    method: 'DELETE'
+  })
+  if (!r.ok) throw new Error('HTTP ' + r.status)
+  return r.json()
+}
+
 export async function searchContacts(q) {
   const r = await fetch(`${BASE}/api/search?q=${encodeURIComponent(q)}`)
   if (!r.ok) throw new Error('HTTP ' + r.status)

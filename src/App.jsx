@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { buildGraph } from './lib/graph.js'
-import { fetchContacts, reloadContacts, saveContact, createUid, fetchLayout, recomputeLayout } from './lib/api.js'
+import { fetchContacts, reloadContacts, saveContact, createUid, savePhoto, fetchLayout, recomputeLayout } from './lib/api.js'
 import GraphView from './components/GraphView.jsx'
 import Sidebar from './components/Sidebar.jsx'
 import DetailPanel from './components/DetailPanel.jsx'
@@ -19,6 +19,8 @@ export default function App () {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [hover, setHover] = useState(null) // { data, pos }
+  const [hoverXY, setHoverXY] = useState(null) // clamped position for the hover card
+  const hoverCardRef = useRef(null)
   const [theme, setTheme] = useState(() =>
     window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
   )
@@ -37,6 +39,31 @@ export default function App () {
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
   }, [theme])
+
+  // Keep the hover card inside the graph panel: flip left/up when it would
+  // overflow, then clamp. Runs before paint so the card never visibly jumps.
+  useLayoutEffect(() => {
+    const el = hoverCardRef.current
+    if (!hover || !el) {
+      setHoverXY(null)
+      return
+    }
+    const parent = el.offsetParent || el.parentElement
+    const pad = 8
+    const off = 12
+    const cw = parent?.clientWidth || window.innerWidth
+    const ch = parent?.clientHeight || window.innerHeight
+    const w = el.offsetWidth
+    const h = el.offsetHeight
+    let x = hover.pos.x + off
+    let y = hover.pos.y + off
+    if (x + w + pad > cw) x = hover.pos.x - off - w
+    if (y + h + pad > ch) y = hover.pos.y - off - h
+    x = Math.max(pad, Math.min(x, cw - w - pad))
+    y = Math.max(pad, Math.min(y, ch - h - pad))
+    setHoverXY(prev => (prev && prev.x === x && prev.y === y ? prev : { x, y }))
+  }, [hover])
+
   const actionsRef = useRef(null)
   const focusNonce = useRef(0)
   const loadIdRef = useRef(0)
@@ -127,6 +154,15 @@ export default function App () {
     } finally {
       setSaving(false)
     }
+  }, [])
+
+  // Replaces a contact's photo. The saved card is merged back so the detail
+  // avatar and the graph thumbnail pick up the new versioned photo URL.
+  const onSavePhoto = useCallback(async (contactId, photo) => {
+    const saved = await savePhoto(contactId, photo)
+    setContacts(prev => prev.map(c => (c.uid === saved.uid || c.id === saved.id) ? { ...c, ...saved } : c))
+    setError(null)
+    return saved
   }, [])
 
   // Adds a UID to a vCard that has none. The backend writes only the UID line,
@@ -231,7 +267,14 @@ export default function App () {
         )}
 
         {hover && (
-          <div className="hover-card" style={{ left: hover.pos.x + 12, top: hover.pos.y + 12 }}>
+          <div
+            className="hover-card"
+            ref={hoverCardRef}
+            style={{
+              left: (hoverXY ? hoverXY.x : hover.pos.x + 12),
+              top: (hoverXY ? hoverXY.y : hover.pos.y + 12)
+            }}
+          >
             {hover.data.kind === 'person' && hover.data.contact && (
               <>
                 {hover.data.photo && <img src={hover.data.photo} alt="" className="hc-photo" />}
@@ -259,6 +302,7 @@ export default function App () {
           onClose={() => setSelected(null)}
           onFocusPerson={focusPerson}
           onSave={onSaveContact}
+          onSavePhoto={onSavePhoto}
           onCreateUid={onCreateUid}
           saving={saving}
         />

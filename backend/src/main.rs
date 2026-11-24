@@ -35,6 +35,14 @@ pub struct CompactContact {
     pub photo_url: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct PhotoUpload {
+    #[serde(default)]
+    pub b64: String,
+    #[serde(rename = "type", default)]
+    pub photo_type: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Contact {
     pub id: String,
@@ -42,6 +50,9 @@ pub struct Contact {
     #[serde(default)]
     pub has_uid: bool,
     pub file_path: String,
+    /// Raw structured-name (N) value, kept verbatim so saves do not drop it.
+    #[serde(default)]
+    pub n: String,
     pub name: String,
     pub org: String,
     pub dept: String,
@@ -103,11 +114,26 @@ fn unfold_lines(raw: &str) -> Vec<String> {
     lines
 }
 
+/// Short, stable version tag for a photo, used to bust browser/canvas caches.
+fn photo_version(b64: &str) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    b64.hash(&mut h);
+    format!("{:08x}", (h.finish() & 0xffff_ffff) as u32)
+}
+
+/// Photo endpoint URL for a contact, versioned so a replaced photo reloads.
+fn photo_url_for(uid: &str, b64: Option<&String>) -> Option<String> {
+    b64.map(|b| format!("/api/photo/{}?v={}", uid, photo_version(b)))
+}
+
 fn parse_vcard(path: &PathBuf) -> Option<Contact> {
     let raw = fs::read_to_string(path).ok()?;
     let lines = unfold_lines(&raw);
 
     let mut uid = String::new();
+    let mut n = String::new();
     let mut fn_name = String::new();
     let mut nickname = String::new();
     let mut org = String::new();
@@ -155,7 +181,7 @@ fn parse_vcard(path: &PathBuf) -> Option<Contact> {
         match key_name {
             "UID" => uid = value.trim().to_string(),
             "FN" => { if fn_name.is_empty() { fn_name = value.trim().to_string(); } }
-            "N" => {}
+            "N" => n = value.trim().to_string(),
             "NICKNAME" => nickname = value.trim().to_string(),
             "ORG" => {
                 let seg: Vec<&str> = value.split(';').collect();
@@ -227,17 +253,14 @@ fn parse_vcard(path: &PathBuf) -> Option<Contact> {
     let mut seen = std::collections::HashSet::new();
     categories.retain(|c| seen.insert(c.clone()));
 
-    let photo_url = if photo_b64.is_some() {
-        format!("/api/photo/{}", uid)
-    } else {
-        String::new()
-    };
+    let photo_url = photo_url_for(&uid, photo_b64.as_ref());
 
     Some(Contact {
         id: uid.clone(),
         uid,
         has_uid,
         file_path: path.to_string_lossy().to_string(),
+        n,
         name: fn_name,
         org,
         dept,
@@ -248,7 +271,7 @@ fn parse_vcard(path: &PathBuf) -> Option<Contact> {
         url,
         bday,
         anniversary,
-        photo: photo_url,
+        photo: photo_url.unwrap_or_default(),
         phones,
         emails,
         addresses,
@@ -355,6 +378,59 @@ fn set_uid_line(raw: &str, uid: &str) -> String {
     out.join(nl)
 }
 
+/// Replace (or remove, when `replacement` is None) the PHOTO line without
+/// touching anything else. Folded continuation lines of the old value go too.
+fn rewrite_photo(raw: &str, replacement: Option<String>) -> String {
+    let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+    let lines: Vec<&str> = raw
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 1);
+    let mut seen = false;
+    let mut skip_continuation = false;
+    let mut end_at: Option<usize> = None;
+    for line in lines {
+        let continuation = line.starts_with(' ') || line.starts_with('\t');
+        if skip_continuation && continuation {
+            continue;
+        }
+        skip_continuation = false;
+        if !continuation {
+            let upper = line.to_uppercase();
+            let key = upper
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if key == "PHOTO" {
+                if !seen {
+                    if let Some(rep) = &replacement {
+                        out.push(rep.clone());
+                    }
+                    seen = true;
+                }
+                skip_continuation = true;
+                continue;
+            }
+            if key == "END" && end_at.is_none() {
+                end_at = Some(out.len());
+            }
+        }
+        out.push(line.to_string());
+    }
+    if !seen {
+        if let Some(rep) = replacement {
+            let at = end_at.unwrap_or(out.len());
+            out.insert(at, rep);
+        }
+    }
+    out.join(nl)
+}
+
 fn load_all() -> HashMap<String, Contact> {
     let mut map = HashMap::new();
     for entry in WalkDir::new(VCF_DIR).into_iter().filter_map(|e| e.ok()) {
@@ -378,8 +454,14 @@ fn serialize_vcard(c: &Contact) -> String {
     if !c.categories.is_empty() {
         out.push_str(&format!("CATEGORIES:{}\n", c.categories.join(",")));
     }
-    if !c.org.is_empty() { out.push_str(&format!("ORG:{}\n", c.org)); }
-    if !c.dept.is_empty() { /* keep dept in extras? skip */ }
+    if !c.n.is_empty() { out.push_str(&format!("N:{}\n", c.n)); }
+    if !c.org.is_empty() || !c.dept.is_empty() {
+        if c.dept.is_empty() {
+            out.push_str(&format!("ORG:{}\n", c.org));
+        } else {
+            out.push_str(&format!("ORG:{};{}\n", c.org, c.dept));
+        }
+    }
     if !c.title.is_empty() { out.push_str(&format!("TITLE:{}\n", c.title)); }
     if !c.role.is_empty() { out.push_str(&format!("ROLE:{}\n", c.role)); }
     for e in &c.emails {
@@ -1116,7 +1198,7 @@ fn build_graph(db: &HashMap<String, Contact>) -> GraphData {
                 c.name.clone()
             },
             photo_url: if c.photo_b64.is_some() {
-                Some(format!("/api/photo/{}", c.uid))
+                photo_url_for(&c.uid, c.photo_b64.as_ref())
             } else { None },
             org: if c.org.is_empty() { None } else { Some(c.org.clone()) },
             title: if c.title.is_empty() { None } else { Some(c.title.clone()) },
@@ -1152,7 +1234,7 @@ fn to_compact(c: &Contact) -> CompactContact {
         org: c.org.clone(),
         title: c.title.clone(),
         categories: c.categories.clone(),
-        photo_url: if c.photo_b64.is_some() { Some(format!("/api/photo/{}", c.uid)) } else { None },
+        photo_url: photo_url_for(&c.uid, c.photo_b64.as_ref()),
     }
 }
 
@@ -1398,6 +1480,105 @@ async fn handle(req: Request<Body>, db: Db) -> Result<Response<Body>, hyper::Err
         return Ok(json_response(StatusCode::OK, &updated));
     }
 
+    // POST /api/contacts/:id/photo -- replace the photo, editing only the PHOTO line
+    if method == Method::POST
+        && path.starts_with("/api/contacts/")
+        && path.ends_with("/photo")
+        && path.len() > "/api/contacts/".len() + 6
+    {
+        let rest = &path["/api/contacts/".len()..path.len() - 6];
+        let id = urldecode(rest.trim_end_matches('/'));
+        let body_bytes = hyper::body::to_bytes(req.into_body()).await.unwrap_or_default();
+        let upload: PhotoUpload = match serde_json::from_slice(&body_bytes) {
+            Ok(u) => u,
+            Err(_) => return Ok(text_response(StatusCode::BAD_REQUEST, "bad json")),
+        };
+        let mut b64 = upload.b64.trim().to_string();
+        if let Some(idx) = b64.find("base64,") {
+            b64 = b64[idx + 7..].to_string();
+        }
+        b64.retain(|c| !c.is_whitespace());
+        if b64.is_empty() {
+            return Ok(text_response(StatusCode::BAD_REQUEST, "empty photo"));
+        }
+        use base64::Engine;
+        let bytes = match base64::engine::general_purpose::STANDARD.decode(&b64) {
+            Ok(b) => b,
+            Err(_) => return Ok(text_response(StatusCode::BAD_REQUEST, "bad base64")),
+        };
+        if bytes.len() > 2_000_000 {
+            return Ok(text_response(StatusCode::PAYLOAD_TOO_LARGE, "photo too large"));
+        }
+        let ty = if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+            "jpeg"
+        } else if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+            "png"
+        } else {
+            return Ok(text_response(StatusCode::BAD_REQUEST, "not a jpeg/png"));
+        };
+        let mut db = db.lock().unwrap();
+        let Some(existing) = db.get(&id).cloned() else {
+            return Ok(not_found());
+        };
+        let raw = match fs::read_to_string(&existing.file_path) {
+            Ok(r) => r,
+            Err(e) => {
+                return Ok(text_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("read error: {}", e),
+                ))
+            }
+        };
+        let line = format!("PHOTO;ENCODING=b;TYPE={}:{}", ty.to_uppercase(), b64);
+        if let Err(e) = fs::write(&existing.file_path, rewrite_photo(&raw, Some(line))) {
+            return Ok(text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("write error: {}", e),
+            ));
+        }
+        let Some(updated) = parse_vcard(&PathBuf::from(&existing.file_path)) else {
+            return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, "reparse error"));
+        };
+        db.remove(&id);
+        db.insert(updated.uid.clone(), updated.clone());
+        return Ok(json_response(StatusCode::OK, &updated));
+    }
+
+    // DELETE /api/contacts/:id/photo -- remove the PHOTO line only
+    if method == Method::DELETE
+        && path.starts_with("/api/contacts/")
+        && path.ends_with("/photo")
+        && path.len() > "/api/contacts/".len() + 6
+    {
+        let rest = &path["/api/contacts/".len()..path.len() - 6];
+        let id = urldecode(rest.trim_end_matches('/'));
+        let mut db = db.lock().unwrap();
+        let Some(existing) = db.get(&id).cloned() else {
+            return Ok(not_found());
+        };
+        let raw = match fs::read_to_string(&existing.file_path) {
+            Ok(r) => r,
+            Err(e) => {
+                return Ok(text_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("read error: {}", e),
+                ))
+            }
+        };
+        if let Err(e) = fs::write(&existing.file_path, rewrite_photo(&raw, None)) {
+            return Ok(text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("write error: {}", e),
+            ));
+        }
+        let Some(updated) = parse_vcard(&PathBuf::from(&existing.file_path)) else {
+            return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, "reparse error"));
+        };
+        db.remove(&id);
+        db.insert(updated.uid.clone(), updated.clone());
+        return Ok(json_response(StatusCode::OK, &updated));
+    }
+
     // PUT /api/contacts/:uid
     if method == Method::PUT && path.starts_with("/api/contacts/") {
         let uid = urldecode(&path["/api/contacts/".len()..]);
@@ -1499,5 +1680,73 @@ mod uid_tests {
         assert_eq!(&u[14..15], "4");
         assert!(matches!(&u[19..20], "8" | "9" | "a" | "b"));
         assert_eq!(u.matches('-').count(), 4);
+    }
+}
+
+#[cfg(test)]
+mod photo_tests {
+    use super::*;
+
+    #[test]
+    fn inserts_photo_before_end() {
+        let raw = "BEGIN:VCARD\nVERSION:4.0\nFN:X\nEND:VCARD\n";
+        let out = rewrite_photo(raw, Some("PHOTO;TYPE=JPEG:abc".into()));
+        let photo = out.find("PHOTO;TYPE=JPEG:abc").unwrap();
+        assert!(photo < out.find("END:VCARD").unwrap());
+        assert!(out.contains("FN:X"));
+    }
+
+    #[test]
+    fn replaces_photo_and_drops_folded_tail() {
+        let raw = "BEGIN:VCARD\nVERSION:4.0\nPHOTO;ENCODING=b:\n AAA\n BBB\nFN:X\nEND:VCARD\n";
+        let out = rewrite_photo(raw, Some("PHOTO;ENCODING=b;TYPE=JPEG:new".into()));
+        assert!(out.contains("PHOTO;ENCODING=b;TYPE=JPEG:new"));
+        assert!(!out.contains(" AAA"));
+        assert!(!out.contains(" BBB"));
+        assert_eq!(out.matches("PHOTO").count(), 1);
+        assert!(out.contains("FN:X"));
+    }
+
+    #[test]
+    fn removes_photo_and_keeps_line_endings() {
+        let raw = "BEGIN:VCARD\r\nVERSION:4.0\r\nPHOTO:x\r\nN:Doe;John;;;\r\nEND:VCARD\r\n";
+        let out = rewrite_photo(raw, None);
+        assert!(!out.contains("PHOTO"));
+        assert!(out.contains("N:Doe;John;;;"));
+        assert!(out.ends_with("END:VCARD\r\n"));
+    }
+
+    #[test]
+    fn remove_is_a_noop_without_photo() {
+        let raw = "BEGIN:VCARD\nFN:X\nEND:VCARD\n";
+        assert_eq!(rewrite_photo(raw, None), raw);
+    }
+
+    #[test]
+    fn photo_version_changes_with_content() {
+        assert_eq!(photo_version("abc"), photo_version("abc"));
+        assert_ne!(photo_version("abc"), photo_version("abd"));
+    }
+
+    #[test]
+    fn save_round_trip_keeps_n_and_org_department() {
+        let dir = std::env::temp_dir().join(format!("vcfgraph-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("roundtrip.vcf");
+        std::fs::write(
+            &path,
+            "BEGIN:VCARD\nVERSION:4.0\nUID:u1\nFN:John Doe\nN:Doe;John;;;\nORG:ACME;R&D\nDEPT:R&D\nNOTE:hi\nEND:VCARD\n",
+        )
+        .unwrap();
+        let c = parse_vcard(&path).expect("parsed");
+        assert_eq!(c.n, "Doe;John;;;");
+        assert_eq!(c.dept, "R&D");
+        let out = serialize_vcard(&c);
+        assert!(out.contains("N:Doe;John;;;"));
+        assert!(out.contains("ORG:ACME;R&D"));
+        assert!(out.contains("DEPT:R&D"));
+        assert!(out.contains("NOTE:hi"));
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_dir(&dir).ok();
     }
 }

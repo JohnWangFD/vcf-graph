@@ -29,6 +29,44 @@ function hexToRgba(hex, a = 1) {
   return [0.6,0.6,0.6,a]
 }
 
+// Readable text colour for a fill: pick whichever ink has the better WCAG
+// contrast, so both dark and pale category colours stay legible.
+function srgbLuminance(hex) {
+  const [r,g,b] = hexToRgba(hex, 1).map(v => v <= 0.03928 ? v/12.92 : Math.pow((v+0.055)/1.055, 2.4))
+  return 0.2126*r + 0.7152*g + 0.0722*b
+}
+function textOn(hex) {
+  const fill = srgbLuminance(hex)
+  const white = 1.05 / (fill + 0.05)
+  const dark = (fill + 0.05) / (srgbLuminance('#0b1d17') + 0.05)
+  return white >= dark ? '#ffffff' : '#0b1d17'
+}
+
+// Shrink the font (within reason) so a long name needs less truncation.
+function fitFont(ctx, text, maxW, maxFs, minFs = 8) {
+  let fs = maxFs
+  ctx.font = `${fs}px Inter, Segoe UI, sans-serif`
+  while (fs > minFs && ctx.measureText(String(text || '')).width > maxW) {
+    fs = Math.max(minFs, fs - 0.5)
+    ctx.font = `${fs}px Inter, Segoe UI, sans-serif`
+  }
+  return fs
+}
+
+// Truncate with an ellipsis so the text fits inside maxW at the current font.
+function fitText(ctx, text, maxW) {
+  const s = String(text || '')
+  if (!s) return ''
+  if (ctx.measureText(s).width <= maxW) return s
+  let lo = 0, hi = s.length - 1
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2)
+    if (ctx.measureText(s.slice(0, mid) + '…').width <= maxW) lo = mid
+    else hi = mid - 1
+  }
+  return lo > 0 ? s.slice(0, lo) + '…' : ''
+}
+
 function buildSpatialIndex(graph, cellSize = 120) {
   const cells = new Map()
   if (!graph) return { cells, cellSize }
@@ -427,14 +465,29 @@ export default function GraphView({
         else ctx.strokeRect(sx-r2, sy-r2, r2*2, r2*2)
       }
 
-      // Labels below node box
+      // Labels: categories inside the circle, persons below the node
       const q = String(searchRef.current || '').trim().toLowerCase()
+      // Effective fill for a category, mirroring the node-pass overrides so the
+      // ink colour always matches what is actually painted.
+      const catFill = (id, attr) => {
+        const dim = theme === 'dark' ? '#2a3442' : '#d7dee7'
+        if (q) {
+          const hay = `${attr.name || attr.label || ''} ${id}`.toLowerCase()
+          if (!hay.includes(q)) return dim
+        } else if (focusId && !neighbors.has(id)) {
+          return dim
+        }
+        if (id === state.selected) return '#ffd166'
+        if (q) return '#7dd87d'
+        return attr.color || '#888888'
+      }
       ctx.textAlign = 'center'
       ctx.textBaseline = 'top'
       for (const id of candidates) {
         const attr = g.nodes.get(id); if (!attr) continue
         if (!nodeVisible(id, attr)) continue
-        let show = cam.ratio < 1.3
+        const isCat = isCategoryKind(attr.kind)
+        let show = isCat || cam.ratio < 1.3
         const isFocus = focusId && (id===focusId || neighbors.has(id))
         if (id===sel || id===hov) show = true
         if (q) { const hay=(attr.kind==='person'?`${attr.label||''} ${attr.org||''} ${attr.title||''} ${attr.nickname||''} ${(attr.categories||[]).join(' ')}`:`${attr.name||attr.label||''}`).toLowerCase(); if(hay.includes(q)) show=true }
@@ -443,6 +496,39 @@ export default function GraphView({
         const sy = ((attr.y - cam.y) / ratio) + h/2
         if (sx<-120||sy<-120||sx>w+120||sy>h+120) continue
         const r2 = Math.max(6, (attr.size * 1.1) / ratio)
+        if (isCat) {
+          // Below this the circle is only a few pixels wide and any glyphs
+          // turn into noise; the category name reappears as soon as you zoom.
+          if (r2 < 9) continue
+          // Name on top, member count below, both centred inside the circle.
+          const ink = textOn(catFill(id, attr))
+          const maxW = Math.max(10, r2 * 1.7 - 4)
+          const rawName = String(attr.name || attr.label || '')
+          const fs = fitFont(ctx, rawName, maxW, Math.max(8, Math.min(14, r2 * 0.42)), 8)
+          const countFs = Math.max(7, Math.min(10, fs * 0.8))
+          // Direct member count, matching the sidebar and the click-through list.
+          const members = attr.members ? attr.members.length : 0
+          const count = members > 0 ? String(members) : ''
+          const nameY = count ? sy - countFs * 0.6 : sy
+          const countY = sy + fs * 0.62
+          ctx.textBaseline = 'middle'
+          ctx.strokeStyle = ink === '#ffffff' ? 'rgba(0,0,0,0.5)' : 'rgba(255,255,255,0.6)'
+          ctx.lineWidth = Math.max(1.4, fs * 0.18)
+          const name = fitText(ctx, rawName, maxW)
+          ctx.fillStyle = ink
+          if (name) {
+            ctx.strokeText(name, sx, nameY)
+            ctx.fillText(name, sx, nameY)
+          }
+          if (count) {
+            ctx.font = `${countFs}px Inter, Segoe UI, sans-serif`
+            ctx.lineWidth = Math.max(1.2, countFs * 0.18)
+            ctx.strokeText(count, sx, countY)
+            ctx.fillText(count, sx, countY)
+          }
+          continue
+        }
+        ctx.textBaseline = 'top'
         const label = String(attr.label || attr.name || '')
         const maxChars = Math.max(4, Math.floor((r2*2.5) / 7))
         const text = label.length > maxChars ? label.slice(0, maxChars-1) + '…' : label

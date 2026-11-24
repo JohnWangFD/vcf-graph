@@ -5,10 +5,15 @@
 //   -> level3 "ball" (small circle, child of combat; only first segment of remainder)
 // Persons stay as separate nodes connected by edges to their leaf category.
 
-function hueFor (str) {
-  let h = 0
-  for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) >>> 0
-  return h % 360
+function hslToHex (h, s, l) {
+  const hue = ((h % 360) + 360) % 360
+  const sat = s / 100
+  const light = l / 100
+  const k = n => (n + hue / 30) % 12
+  const a = sat * Math.min(light, 1 - light)
+  const f = n => light - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)))
+  const hex = x => Math.round(255 * x).toString(16).padStart(2, '0')
+  return '#' + hex(f(0)) + hex(f(8)) + hex(f(4))
 }
 
 function splitCategory (cat) {
@@ -26,14 +31,35 @@ function leafId (cat) {
   return `cat:${l1}`
 }
 
-function colorsFor (cat) {
-  const { l1 } = splitCategory(cat)
-  const hue = hueFor(l1.toLowerCase())
-  return {
-    l1: '#4CAF50',
-    l2: '#66BB6A',
-    l3: '#81C784',
-    person: '#9AA0A6'
+const PERSON_COLOR = '#9AA0A6'
+
+// Golden-angle hues: walk the sorted top-level category list and step the hue
+// by 137.5deg each time. Any two categories sit as far apart on the colour
+// wheel as possible, the assignment is deterministic across reloads, and it
+// always covers the full category set (filters never reshuffle colours).
+const GOLDEN_ANGLE = 137.508
+
+function assignCategoryColors (cats) {
+  const all = [...cats.values()]
+  const tops = all
+    .filter(c => c.level === 1)
+    .sort((a, b) => a.name.localeCompare(b.name))
+  for (let i = 0; i < tops.length; i++) {
+    const top = tops[i]
+    const hue = (i * GOLDEN_ANGLE) % 360
+    top.color = hslToHex(hue, 58, 46)
+    const kids = all
+      .filter(c => c.parent === top.id)
+      .sort((a, b) => a.name.localeCompare(b.name))
+    kids.forEach((kid, j) => {
+      kid.color = hslToHex(hue + 10 + j * 4, 52, 56)
+      const grand = all
+        .filter(c => c.parent === kid.id)
+        .sort((a, b) => a.name.localeCompare(b.name))
+      grand.forEach((g, k) => {
+        g.color = hslToHex(hue + 20 + j * 4 + k * 4, 46, 64)
+      })
+    })
   }
 }
 
@@ -44,13 +70,13 @@ export function buildGraph (contacts) {
     const { l1, l2, l3 } = splitCategory(cat)
     if (!l1) return null
     const id1 = `cat:${l1}`
-    if (!cats.has(id1)) cats.set(id1, { id: id1, name: l1, kind: 'category', level: 1, color: colorsFor(cat).l1, parent: null, members: [] })
+    if (!cats.has(id1)) cats.set(id1, { id: id1, name: l1, kind: 'category', level: 1, color: '', parent: null, members: [] })
     if (!l2) return id1
     const id2 = `sub:${l1}.${l2}`
-    if (!cats.has(id2)) cats.set(id2, { id: id2, name: l2, kind: 'subcategory', level: 2, color: colorsFor(cat).l2, parent: id1, members: [] })
+    if (!cats.has(id2)) cats.set(id2, { id: id2, name: l2, kind: 'subcategory', level: 2, color: '', parent: id1, members: [] })
     if (!l3) return id2
     const id3 = `sub2:${l1}.${l2}.${l3}`
-    if (!cats.has(id3)) cats.set(id3, { id: id3, name: l3, kind: 'subsubcategory', level: 3, color: colorsFor(cat).l3, parent: id2, members: [] })
+    if (!cats.has(id3)) cats.set(id3, { id: id3, name: l3, kind: 'subsubcategory', level: 3, color: '', parent: id2, members: [] })
     return id3
   }
 
@@ -65,6 +91,8 @@ export function buildGraph (contacts) {
   const nodes = []
   const edges = []
   const elements = [] // keep for compatibility
+
+  assignCategoryColors(cats)
 
   for (const cn of cats.values()) {
     const data = {
@@ -83,14 +111,12 @@ export function buildGraph (contacts) {
   }
 
   for (const c of contacts) {
-    const firstCat = (c.categories || [])[0]
-    const col = firstCat ? colorsFor(firstCat).person : '#9AA0A6'
     const contactId = c.uid || c.id
     const data = {
       id: 'p:' + contactId,
       label: c.nickname ? `${c.fn || c.name} (${c.nickname})` : (c.fn || c.name),
       kind: 'person',
-      color: col,
+      color: PERSON_COLOR,
       photo: c.photo || c.photo_url || undefined,
       contactId,
       tags: c.tagIds,
