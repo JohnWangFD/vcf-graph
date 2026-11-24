@@ -45,6 +45,15 @@ export async function saveContact(contact) {
   return r.json()
 }
 
+// Creates a UID only when the vCard has none; the backend edits just the UID line.
+export async function createUid(id) {
+  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/uid`, {
+    method: 'POST'
+  })
+  if (!r.ok) throw new Error('HTTP ' + r.status)
+  return r.json()
+}
+
 export async function searchContacts(q) {
   const r = await fetch(`${BASE}/api/search?q=${encodeURIComponent(q)}`)
   if (!r.ok) throw new Error('HTTP ' + r.status)

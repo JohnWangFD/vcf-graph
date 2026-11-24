@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { buildGraph } from './lib/graph.js'
-import { fetchContacts, reloadContacts, saveContact, fetchLayout, recomputeLayout } from './lib/api.js'
+import { fetchContacts, reloadContacts, saveContact, createUid, fetchLayout, recomputeLayout } from './lib/api.js'
 import GraphView from './components/GraphView.jsx'
 import Sidebar from './components/Sidebar.jsx'
 import DetailPanel from './components/DetailPanel.jsx'
@@ -129,6 +129,33 @@ export default function App () {
     }
   }, [])
 
+  // Adds a UID to a vCard that has none. The backend writes only the UID line,
+  // so the contact's identity (and layout key) changes from filename to UUID.
+  const onCreateUid = useCallback(async (contactId) => {
+    try {
+      const saved = await createUid(contactId)
+      if (saved?.uid && saved.uid !== contactId) {
+        setContacts(prev => prev.map(c => (c.uid === contactId || c.id === contactId) ? saved : c))
+        setPositions(prev => {
+          if (!prev || prev[contactId] === undefined) return prev
+          const next = { ...prev }
+          next[saved.uid] = prev[contactId]
+          delete next[contactId]
+          return next
+        })
+        setSelected(s => {
+          if (!s || (s.personId !== contactId && s.id !== 'p:' + contactId)) return s
+          return { ...s, personId: saved.uid, id: 'p:' + saved.uid }
+        })
+      }
+      setError(null)
+      return saved
+    } catch (e) {
+      setError('UID creation failed: ' + e.message)
+      throw e
+    }
+  }, [])
+
   const onDragOver = e => {
     e.preventDefault()
     if ([...e.dataTransfer.types].includes('Files')) setDragging(true)
@@ -232,6 +259,7 @@ export default function App () {
           onClose={() => setSelected(null)}
           onFocusPerson={focusPerson}
           onSave={onSaveContact}
+          onCreateUid={onCreateUid}
           saving={saving}
         />
       </main>

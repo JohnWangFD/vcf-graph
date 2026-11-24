@@ -238,6 +238,43 @@ section h2 .soft { opacity: .7; }
 .person-head { display: flex; gap: 12px; align-items: center; margin-bottom: 12px; }
 .person-head h3 { margin: 0; font-size: 17px; }
 .person-head .sub { color: var(--muted); font-size: 12.5px; margin-top: 3px; }
+
+/* ---------- UID box ---------- */
+.uid-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  margin: -4px 0 12px;
+}
+.uid-label {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: .07em;
+  color: var(--muted);
+}
+.uid-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+.uid-box:hover { border-color: var(--accent); }
+.uid-box .uid-ellipsis { color: var(--muted); }
+.uid-box .uid-icon { color: var(--muted); font-size: 11px; }
+.uid-box.copied { border-color: var(--accent); }
+.uid-box.copied .uid-icon { color: var(--accent); }
+.uid-box.uid-missing { color: var(--muted); font-family: inherit; }
+.uid-box:disabled { opacity: .6; cursor: default; }
+.uid-note { font-size: 11px; color: var(--accent); }
+.uid-note.error { color: var(--danger); }
 .avatar {
   border-radius: 50%;
   object-fit: cover;

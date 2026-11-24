@@ -25,6 +25,8 @@ pub struct Address { pub r#type: String, pub value: String }
 pub struct CompactContact {
     pub id: String,
     pub uid: String,
+    #[serde(default)]
+    pub has_uid: bool,
     pub name: String,
     pub nickname: String,
     pub org: String,
@@ -37,6 +39,8 @@ pub struct CompactContact {
 pub struct Contact {
     pub id: String,
     pub uid: String,
+    #[serde(default)]
+    pub has_uid: bool,
     pub file_path: String,
     pub name: String,
     pub org: String,
@@ -211,6 +215,7 @@ fn parse_vcard(path: &PathBuf) -> Option<Contact> {
         }
     }
 
+    let has_uid = !uid.trim().is_empty();
     if uid.is_empty() {
         uid = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
     }
@@ -231,6 +236,7 @@ fn parse_vcard(path: &PathBuf) -> Option<Contact> {
     Some(Contact {
         id: uid.clone(),
         uid,
+        has_uid,
         file_path: path.to_string_lossy().to_string(),
         name: fn_name,
         org,
@@ -252,6 +258,101 @@ fn parse_vcard(path: &PathBuf) -> Option<Contact> {
         photo_b64,
         photo_type,
     })
+}
+
+/// Random UUID v4. Uses the kernel entropy pool; falls back to a hashed
+/// time/pid/counter mix if /dev/urandom cannot be read.
+fn generate_uuid_v4() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    let from_urandom = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    if !from_urandom {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut seed = |salt: u64| {
+            let mut h = DefaultHasher::new();
+            now.hash(&mut h);
+            std::process::id().hash(&mut h);
+            count.hash(&mut h);
+            salt.hash(&mut h);
+            h.finish()
+        };
+        bytes[0..8].copy_from_slice(&seed(1).to_le_bytes());
+        bytes[8..16].copy_from_slice(&seed(2).to_le_bytes());
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant 10xx
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5],
+        bytes[6], bytes[7],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    )
+}
+
+/// Replace (or insert) the UID line without touching the rest of the vCard.
+fn set_uid_line(raw: &str, uid: &str) -> String {
+    let crlf = raw.contains("\r\n");
+    let nl = if crlf { "\r\n" } else { "\n" };
+    let lines: Vec<&str> = raw
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len() + 1);
+    let mut replaced = false;
+    let mut skip_continuation = false;
+    let mut version_at: Option<usize> = None;
+    let mut begin_at: Option<usize> = None;
+    for line in lines {
+        let continuation = line.starts_with(' ') || line.starts_with('\t');
+        if skip_continuation && continuation {
+            continue;
+        }
+        skip_continuation = false;
+        if !continuation {
+            let upper = line.to_uppercase();
+            let key = upper
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if key == "UID" && !replaced {
+                out.push(format!("UID:{}", uid));
+                replaced = true;
+                skip_continuation = true;
+                continue;
+            }
+            if key == "VERSION" && version_at.is_none() {
+                version_at = Some(out.len());
+            }
+            if key == "BEGIN" && begin_at.is_none() {
+                begin_at = Some(out.len());
+            }
+        }
+        out.push(line.to_string());
+    }
+    if !replaced {
+        let at = version_at
+            .map(|i| i + 1)
+            .or_else(|| begin_at.map(|i| i + 1))
+            .unwrap_or(0);
+        out.insert(at, format!("UID:{}", uid));
+    }
+    out.join(nl)
 }
 
 fn load_all() -> HashMap<String, Contact> {
@@ -1045,6 +1146,7 @@ fn to_compact(c: &Contact) -> CompactContact {
     CompactContact {
         id: c.id.clone(),
         uid: c.uid.clone(),
+        has_uid: c.has_uid,
         name: c.name.clone(),
         nickname: c.nickname.clone(),
         org: c.org.clone(),
@@ -1251,6 +1353,51 @@ async fn handle(req: Request<Body>, db: Db) -> Result<Response<Body>, hyper::Err
         return Ok(json_response(StatusCode::OK, &results));
     }
 
+    // POST /api/contacts/:id/uid -- create a UID for a card that has none
+    if method == Method::POST
+        && path.starts_with("/api/contacts/")
+        && path.ends_with("/uid")
+        && path.len() > "/api/contacts/".len() + 4
+    {
+        let rest = &path["/api/contacts/".len()..path.len() - 4];
+        let id = urldecode(rest.trim_end_matches('/'));
+        let mut db = db.lock().unwrap();
+        let Some(existing) = db.get(&id).cloned() else {
+            return Ok(not_found());
+        };
+        // Idempotent: a card that already has a real UID is returned unchanged.
+        if existing.has_uid && !existing.uid.is_empty() {
+            return Ok(json_response(StatusCode::OK, &existing));
+        }
+        let mut new_uid = generate_uuid_v4();
+        let mut guard = 0;
+        while db.contains_key(&new_uid) && guard < 8 {
+            new_uid = generate_uuid_v4();
+            guard += 1;
+        }
+        let raw = match fs::read_to_string(&existing.file_path) {
+            Ok(r) => r,
+            Err(e) => {
+                return Ok(text_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("read error: {}", e),
+                ))
+            }
+        };
+        if let Err(e) = fs::write(&existing.file_path, set_uid_line(&raw, &new_uid)) {
+            return Ok(text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("write error: {}", e),
+            ));
+        }
+        let Some(updated) = parse_vcard(&PathBuf::from(&existing.file_path)) else {
+            return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, "reparse error"));
+        };
+        db.remove(&id);
+        db.insert(updated.uid.clone(), updated.clone());
+        return Ok(json_response(StatusCode::OK, &updated));
+    }
+
     // PUT /api/contacts/:uid
     if method == Method::PUT && path.starts_with("/api/contacts/") {
         let uid = urldecode(&path["/api/contacts/".len()..]);
@@ -1273,6 +1420,8 @@ async fn handle(req: Request<Body>, db: Db) -> Result<Response<Body>, hyper::Err
             if let Err(e) = fs::write(&updated.file_path, content) {
                 return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("write error: {}", e)));
             }
+            // serialize_vcard always writes a UID line, so the card has one now.
+            updated.has_uid = !updated.uid.is_empty();
             db.insert(uid.clone(), updated.clone());
         }
         return Ok(json_response(StatusCode::OK, &updated));
@@ -1302,4 +1451,53 @@ fn urldecode(s: &str) -> String {
         i += 1;
     }
     out
+}
+
+#[cfg(test)]
+mod uid_tests {
+    use super::*;
+
+    #[test]
+    fn inserts_uid_after_version() {
+        let raw = "BEGIN:VCARD\nVERSION:4.0\nFN:X\nEND:VCARD\n";
+        let out = set_uid_line(raw, "abc");
+        assert!(out.contains("\nUID:abc\n"));
+        assert!(out.find("UID:abc").unwrap() > out.find("VERSION").unwrap());
+        assert!(out.contains("FN:X"));
+    }
+
+    #[test]
+    fn replaces_existing_uid_and_preserves_crlf() {
+        let raw = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:old\r\nFN:X\r\nEND:VCARD\r\n";
+        let out = set_uid_line(raw, "new");
+        assert!(out.contains("UID:new\r\n"));
+        assert!(!out.contains("UID:old"));
+        assert!(out.ends_with("\r\n"));
+    }
+
+    #[test]
+    fn keeps_unrelated_lines_untouched() {
+        let raw = "BEGIN:VCARD\nVERSION:4.0\nUID:old\nN:Doe;John;;;\nDEPT:R&D\nEND:VCARD\n";
+        let out = set_uid_line(raw, "new");
+        assert!(out.contains("N:Doe;John;;;"));
+        assert!(out.contains("DEPT:R&D"));
+    }
+
+    #[test]
+    fn replaces_folded_uid() {
+        let raw = "BEGIN:VCARD\nVERSION:4.0\nUID:abc\n def\nFN:X\nEND:VCARD\n";
+        let out = set_uid_line(raw, "new");
+        assert!(out.contains("\nUID:new\n"));
+        assert!(!out.contains(" def"));
+        assert!(out.contains("FN:X"));
+    }
+
+    #[test]
+    fn uuid_v4_shape() {
+        let u = generate_uuid_v4();
+        assert_eq!(u.len(), 36);
+        assert_eq!(&u[14..15], "4");
+        assert!(matches!(&u[19..20], "8" | "9" | "a" | "b"));
+        assert_eq!(u.matches('-').count(), 4);
+    }
 }

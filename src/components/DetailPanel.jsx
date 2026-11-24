@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { fetchContact } from '../lib/api.js'
 
 function Avatar ({ contact, size = 48 }) {
@@ -13,9 +13,39 @@ function Avatar ({ contact, size = 48 }) {
   )
 }
 
-export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, onSave, saving }) {
+async function copyToClipboard (text) {
+  try {
+    if (navigator.clipboard) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // fall through to the legacy path
+  }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.top = '-1000px'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(ta)
+    return ok
+  } catch {
+    return false
+  }
+}
+
+export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, onSave, onCreateUid, saving }) {
   const [draft, setDraft] = useState(null)
   const [editing, setEditing] = useState(false)
+  const [uidCopied, setUidCopied] = useState(false)
+  const [uidBusy, setUidBusy] = useState(false)
+  const [uidError, setUidError] = useState('')
+  const uidTimer = useRef(null)
 
   useEffect(() => {
     let cancelled = false
@@ -36,6 +66,39 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
     }
     return () => { cancelled = true }
   }, [selected, graph])
+
+  useEffect(() => {
+    setUidCopied(false)
+    setUidError('')
+  }, [selected?.personId])
+
+  useEffect(() => () => { if (uidTimer.current) clearTimeout(uidTimer.current) }, [])
+
+  const handleUidClick = async () => {
+    if (uidBusy) return
+    setUidError('')
+    let uid = draft?.uid
+    const hasUid = !!draft?.has_uid && !!uid
+    if (!hasUid) {
+      if (!onCreateUid || !draft?.id) { setUidError('Cannot create UID'); return }
+      setUidBusy(true)
+      try {
+        const saved = await onCreateUid(draft.id)
+        uid = saved?.uid
+      } catch {
+        setUidError('Could not create UID')
+        setUidBusy(false)
+        return
+      }
+      setUidBusy(false)
+    }
+    if (!uid) { setUidError('Could not create UID'); return }
+    const ok = await copyToClipboard(uid.slice(-12))
+    if (!ok) { setUidError('Copy failed'); return }
+    setUidCopied(true)
+    if (uidTimer.current) clearTimeout(uidTimer.current)
+    uidTimer.current = setTimeout(() => setUidCopied(false), 1600)
+  }
 
   if (!selected) return null
 
@@ -107,6 +170,32 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
           )}
           <div className="sub">{[draft.title, draft.org].filter(Boolean).join(' · ') || 'No organization'}</div>
         </div>
+      </div>
+
+      <div className="uid-row">
+        <span className="uid-label">UID</span>
+        {draft.has_uid && draft.uid ? (
+          <button
+            className={'uid-box' + (uidCopied ? ' copied' : '')}
+            onClick={handleUidClick}
+            title={`${draft.uid}\nClick to copy the last 12 characters`}
+          >
+            <span className="uid-text"><span className="uid-ellipsis">…</span>{draft.uid.slice(-12)}</span>
+            <span className="uid-icon">{uidCopied ? '✓' : '⧉'}</span>
+          </button>
+        ) : (
+          <button
+            className="uid-box uid-missing"
+            onClick={handleUidClick}
+            disabled={uidBusy}
+            title="This vCard has no UID — click to create one"
+          >
+            {uidBusy ? 'creating…' : 'none — click to create'}
+            {!uidBusy && <span className="uid-icon">＋</span>}
+          </button>
+        )}
+        {uidCopied && <span className="uid-note">Copied</span>}
+        {uidError && <span className="uid-note error">{uidError}</span>}
       </div>
 
       {!editing && (
