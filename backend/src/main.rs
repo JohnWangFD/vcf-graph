@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use walkdir::WalkDir;
 
@@ -454,6 +454,97 @@ fn rewrite_photo(raw: &str, replacement: Option<String>) -> String {
         }
     }
     out.join(nl)
+}
+
+fn expand_tilde(input: &str, home: &Path) -> PathBuf {
+    if input == "~" { return home.to_path_buf(); }
+    if let Some(rest) = input.strip_prefix("~/") { return home.join(rest); }
+    PathBuf::from(input)
+}
+
+fn config_file() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("kingraph").join("config.json"))
+}
+
+fn load_saved_root() -> Option<PathBuf> {
+    let raw = std::fs::read_to_string(config_file()?).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    v.get("root")?.as_str().map(PathBuf::from)
+}
+
+fn save_saved_root(root: &Path) -> std::io::Result<()> {
+    let Some(path) = config_file() else { return Ok(()) };
+    if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
+    let body = serde_json::json!({ "root": root.to_string_lossy() }).to_string();
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(tmp, path)
+}
+
+fn choose_start_root(
+    cli: Option<String>,
+    env_dir: Option<String>,
+    saved: Option<PathBuf>,
+    home: &Path,
+) -> Result<PathBuf, String> {
+    // Explicit choices must exist; the default is created.
+    if let Some(raw) = cli.or(env_dir) {
+        let p = expand_tilde(&raw, home);
+        let canon = std::fs::canonicalize(&p)
+            .map_err(|_| format!("vault folder not found: {}", p.display()))?;
+        if !canon.is_dir() { return Err(format!("not a directory: {}", canon.display())); }
+        return Ok(canon);
+    }
+    if let Some(saved) = saved {
+        if let Ok(canon) = std::fs::canonicalize(&saved) {
+            if canon.is_dir() { return Ok(canon); }
+        }
+    }
+    let default = home.join("Contacts");
+    std::fs::create_dir_all(&default)
+        .map_err(|e| format!("cannot create {}: {}", default.display(), e))?;
+    std::fs::canonicalize(&default).map_err(|e| format!("cannot resolve {}: {}", default.display(), e))
+}
+
+fn usage() -> String {
+    "usage: kingraph-backend [--dir PATH] [PATH]\n\n\
+     Scans PATH recursively for .vcf cards. Without an argument it uses\n\
+     $KINGRAPH_DIR, then the last used folder, then ~/Contacts.\n"
+        .to_string()
+}
+
+/// Parses `--dir PATH`, `--dir=PATH`, a single bare path, and `-h/--help`.
+fn parse_dir_arg() -> Result<Option<String>, String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut dir: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "-h" || a == "--help" {
+            print!("{}", usage());
+            std::process::exit(0);
+        } else if a == "--dir" {
+            let Some(v) = args.get(i + 1) else {
+                return Err(format!("--dir needs a path\n\n{}", usage()));
+            };
+            dir = Some(v.clone());
+            i += 2;
+            continue;
+        } else if let Some(v) = a.strip_prefix("--dir=") {
+            dir = Some(v.to_string());
+        } else if a.starts_with('-') {
+            return Err(format!("unknown option: {}\n\n{}", a, usage()));
+        } else if dir.is_none() {
+            dir = Some(a.clone());
+        } else {
+            return Err(format!("unexpected argument: {}\n\n{}", a, usage()));
+        }
+        i += 1;
+    }
+    Ok(dir)
 }
 
 fn load_all() -> HashMap<String, Contact> {
@@ -1346,6 +1437,18 @@ fn not_found() -> Response<Body> {
 
 #[tokio::main]
 async fn main() {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let cli_dir = match parse_dir_arg() {
+        Ok(v) => v,
+        Err(msg) => { eprintln!("{}", msg); std::process::exit(2); }
+    };
+    let start = match choose_start_root(cli_dir, std::env::var("KINGRAPH_DIR").ok(), load_saved_root(), &home) {
+        Ok(p) => p,
+        Err(msg) => { eprintln!("{}", msg); std::process::exit(2); }
+    };
+    let _ = save_saved_root(&start);
+    println!("Vault start: {}", start.display());
+
     let db: Db = Arc::new(Mutex::new(load_all()));
     let db_clone = db.clone();
 
@@ -1904,5 +2007,97 @@ mod create_tests {
         assert!(out.ends_with("END:VCARD\n"));
         assert!(!out.contains("PHOTO"));
         assert_eq!(out.matches("UID:").count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod root_tests {
+    use super::*;
+
+    static CONFIG_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn tmp(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("kg-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn expands_leading_tilde_only() {
+        let home = Path::new("/home/dc");
+        assert_eq!(expand_tilde("~/Cards", home), PathBuf::from("/home/dc/Cards"));
+        assert_eq!(expand_tilde("~", home), PathBuf::from("/home/dc"));
+        assert_eq!(expand_tilde("/abs", home), PathBuf::from("/abs"));
+        assert_eq!(expand_tilde("rel", home), PathBuf::from("rel"));
+    }
+
+    #[test]
+    fn cli_wins_over_env_saved_and_default() {
+        let home = tmp("home-cli");
+        let cli = home.join("cli");
+        let env = home.join("env");
+        let saved = home.join("saved");
+        for d in [&cli, &env, &saved] { std::fs::create_dir_all(d).unwrap(); }
+        let got = choose_start_root(
+            Some(cli.to_string_lossy().into_owned()),
+            Some(env.to_string_lossy().into_owned()),
+            Some(saved),
+            &home,
+        ).unwrap();
+        assert_eq!(got, cli.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn env_wins_over_saved_and_default() {
+        let home = tmp("home-env");
+        let env = home.join("env");
+        let saved = home.join("saved");
+        for d in [&env, &saved] { std::fs::create_dir_all(d).unwrap(); }
+        let got = choose_start_root(None, Some(env.to_string_lossy().into_owned()), Some(saved), &home).unwrap();
+        assert_eq!(got, env.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn saved_wins_over_default() {
+        let home = tmp("home-saved");
+        let saved = home.join("saved");
+        std::fs::create_dir_all(&saved).unwrap();
+        let got = choose_start_root(None, None, Some(saved), &home).unwrap();
+        assert_eq!(got, home.join("saved").canonicalize().unwrap());
+    }
+
+    #[test]
+    fn missing_saved_root_falls_back_to_default() {
+        let home = tmp("home-saved-missing");
+        let got = choose_start_root(None, None, Some(home.join("gone")), &home).unwrap();
+        assert_eq!(got, home.join("Contacts").canonicalize().unwrap());
+        assert!(got.is_dir());
+    }
+
+    #[test]
+    fn missing_explicit_dir_errors() {
+        let home = tmp("home-explicit-missing");
+        let err = choose_start_root(Some("/definitely/not/here".into()), None, None, &home).unwrap_err();
+        assert!(err.contains("not found"), "got: {}", err);
+    }
+
+    #[test]
+    fn spaced_and_unicode_paths_survive() {
+        let home = tmp("home-spaced");
+        let dir = home.join("My Cards 家人");
+        std::fs::create_dir_all(&dir).unwrap();
+        let got = choose_start_root(Some(dir.to_string_lossy().into_owned()), None, None, &home).unwrap();
+        assert_eq!(got, dir.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn saves_and_loads_the_root() {
+        let _guard = CONFIG_ENV.lock().unwrap();
+        let home = tmp("home-config");
+        std::env::set_var("XDG_CONFIG_HOME", home.join("config"));
+        save_saved_root(Path::new("/tmp/example")).unwrap();
+        assert_eq!(load_saved_root(), Some(PathBuf::from("/tmp/example")));
+        std::env::remove_var("XDG_CONFIG_HOME");
     }
 }
