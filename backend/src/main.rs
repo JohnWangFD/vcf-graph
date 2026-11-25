@@ -93,6 +93,10 @@ pub struct NewContact {
     #[serde(default)]
     pub name: String,
     #[serde(default)]
+    pub first_name: String,
+    #[serde(default)]
+    pub last_name: String,
+    #[serde(default)]
     pub nickname: String,
     #[serde(default)]
     pub org: String,
@@ -691,19 +695,33 @@ fn normalize_categories (raw: &[String]) -> Vec<String> {
 /// Builds a fresh card from the "+ New" payload. Returns None when the name is
 /// blank, so the caller can answer 400 without generating a file.
 fn new_contact_from (uid: String, file_path: PathBuf, p: &NewContact) -> Option<Contact> {
-    let name = p.name.trim().to_string();
+    let mut first = p.first_name.trim().to_string();
+    let mut last = p.last_name.trim().to_string();
+    let mut name = p.name.trim().to_string();
+    if first.is_empty() && last.is_empty() {
+        if name.is_empty() {
+            return None;
+        }
+        let (f, l) = name_parts_from_n_and_fn("", &name);
+        first = f;
+        last = l;
+    }
+    if name.is_empty() {
+        name = compose_fn(&first, &last);
+    }
     if name.is_empty() {
         return None;
     }
+    let n = compose_n(&last, &first, "", "", "");
     Some(Contact {
         id: uid.clone(),
         uid,
         has_uid: true,
         file_path: file_path.to_string_lossy().to_string(),
-        n: String::new(),
+        n,
         name,
-        first_name: String::new(),
-        last_name: String::new(),
+        first_name: first,
+        last_name: last,
         org: p.org.trim().to_string(),
         dept: p.dept.trim().to_string(),
         title: p.title.trim().to_string(),
@@ -2691,7 +2709,7 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
             Ok(c) => c,
             Err(_) => return Ok(text_response(StatusCode::BAD_REQUEST, "bad json")),
         };
-        if payload.name.trim().is_empty() {
+        if payload.name.trim().is_empty() && payload.first_name.trim().is_empty() && payload.last_name.trim().is_empty() {
             return Ok(text_response(StatusCode::BAD_REQUEST, "name required"));
         }
         let root = state.lock().unwrap().root.clone();

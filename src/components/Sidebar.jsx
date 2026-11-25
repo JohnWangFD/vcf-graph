@@ -9,24 +9,28 @@ export default function Sidebar ({
 }) {
   const inputRef = useRef(null)
   const [newOpen, setNewOpen] = useState(false)
-  const [newName, setNewName] = useState('')
+  const [newLastName, setNewLastName] = useState('')
+  const [newFirstName, setNewFirstName] = useState('')
   const [newCats, setNewCats] = useState([])
   const [creating, setCreating] = useState(false)
   const [folderFilter, setFolderFilter] = useState('')
 
   const resetNew = () => {
     setNewOpen(false)
-    setNewName('')
+    setNewLastName('')
+    setNewFirstName('')
     setNewCats([])
   }
 
   const submitNew = async e => {
     e.preventDefault()
-    const name = newName.trim()
-    if (!name || creating) return
+    const first_name = newFirstName.trim()
+    const last_name = newLastName.trim()
+    const name = [first_name, last_name].filter(Boolean).join(' ')
+    if ((!first_name && !last_name) || creating) return
     setCreating(true)
     try {
-      await onCreateContact({ name, categories: newCats })
+      await onCreateContact({ name, first_name, last_name, categories: newCats })
       resetNew()
     } catch {
       // App shows the error; keep the row open so the input is not lost.
@@ -93,10 +97,16 @@ export default function Sidebar ({
           <form className="new-contact" onSubmit={submitNew}>
             <input
               className="edit-input"
-              placeholder="Name"
-              value={newName}
+              placeholder="Last name"
+              value={newLastName}
               autoFocus
-              onChange={e => setNewName(e.target.value)}
+              onChange={e => setNewLastName(e.target.value)}
+            />
+            <input
+              className="edit-input"
+              placeholder="First name"
+              value={newFirstName}
+              onChange={e => setNewFirstName(e.target.value)}
             />
             <CategoryPicker
               categories={categories}
@@ -105,7 +115,7 @@ export default function Sidebar ({
               placeholder="Category (optional)"
             />
             <div className="btn-row">
-              <button className="btn primary" type="submit" disabled={creating || !newName.trim()}>
+              <button className="btn primary" type="submit" disabled={creating || (!newLastName.trim() && !newFirstName.trim())}>
                 {creating ? 'Adding…' : 'Add'}
               </button>
               <button className="btn" type="button" onClick={resetNew} disabled={creating}>Cancel</button>

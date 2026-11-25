@@ -398,7 +398,7 @@ export default function GraphView({
         if (cam.ratio > 1.4) labelVisible = false
         if (matchSearch) { color = hexToRgba('#7dd87d',1) }
         if (id === state.hovered) { size *= 1.3; }
-        if (id === state.selected) { color = hexToRgba('#ffd166',1); size *= 1.35 }
+        // Selection is indicated by border color in the overlay; avoid yellow fill/size box.
         const shape = isCategoryKind(attr.kind) ? 0 : 1
         nodeData.push(attr.x, attr.y, size*2.2, ...color, shape)
       }
@@ -458,11 +458,12 @@ export default function GraphView({
         if (sx < -r2-10 || sy < -r2-10 || sx > w+r2+10 || sy > h+r2+10) continue
         const isSel = id === sel
         const isRel = focusId && neighbors.has(id)
-        if (isSel) { ctx.strokeStyle = '#ffd166'; ctx.lineWidth = Math.max(2, r2 * 0.12); }
-        else if (isRel) { ctx.strokeStyle = '#ffd166'; ctx.lineWidth = Math.max(1.5, r2 * 0.08); }
-        else { ctx.strokeStyle = 'rgba(255,255,255,0.18)'; ctx.lineWidth = Math.max(1, r2 * 0.04); }
-        if (isCategoryKind(attr.kind)) { ctx.beginPath(); ctx.arc(sx, sy, r2, 0, Math.PI*2); ctx.stroke() }
-        else ctx.strokeRect(sx-r2, sy-r2, r2*2, r2*2)
+        const lw = isSel ? Math.max(2, r2 * 0.12) : isRel ? Math.max(1.5, r2 * 0.08) : Math.max(1, r2 * 0.04)
+        ctx.strokeStyle = (isSel || isRel) ? '#ffd166' : 'rgba(255,255,255,0.18)'
+        ctx.lineWidth = lw
+        const inset = lw / 2 + 1
+        if (isCategoryKind(attr.kind)) { ctx.beginPath(); ctx.arc(sx, sy, Math.max(0, r2 - inset), 0, Math.PI * 2); ctx.stroke() }
+        else ctx.strokeRect(sx - r2 + inset, sy - r2 + inset, Math.max(0, r2 * 2 - inset * 2), Math.max(0, r2 * 2 - inset * 2))
       }
 
       // Labels: categories inside the circle, persons below the node
