@@ -12,8 +12,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use walkdir::WalkDir;
 
-const VCF_DIR: &str = "/home/dc/AI/friends";
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Phone { pub r#type: String, pub value: String }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -123,7 +121,13 @@ pub struct GraphData {
     pub edges: Vec<GraphEdge>,
 }
 
-type Db = Arc<Mutex<HashMap<String, Contact>>>;
+struct AppState {
+    start: PathBuf,
+    root: PathBuf,
+    db: HashMap<String, Contact>,
+}
+
+type State = Arc<Mutex<AppState>>;
 
 fn unfold_lines(raw: &str) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
@@ -547,9 +551,9 @@ fn parse_dir_arg() -> Result<Option<String>, String> {
     Ok(dir)
 }
 
-fn load_all() -> HashMap<String, Contact> {
+fn load_all(root: &Path) -> HashMap<String, Contact> {
     let mut map = HashMap::new();
-    for entry in WalkDir::new(VCF_DIR).into_iter().filter_map(|e| e.ok()) {
+    for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
         let path = entry.path();
         if path.extension().map(|e| e == "vcf").unwrap_or(false) {
             if let Some(c) = parse_vcard(&path.to_path_buf()) {
@@ -668,11 +672,11 @@ pub struct Position {
     pub y: f64,
 }
 
-fn compute_file_hash() -> String {
+fn compute_file_hash(root: &Path) -> String {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     let mut hasher = DefaultHasher::new();
-    for entry in walkdir::WalkDir::new(VCF_DIR).into_iter().filter_map(|e| e.ok()) {
+    for entry in walkdir::WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
         let path = entry.path();
         if path.extension().map(|e| e == "vcf").unwrap_or(false) {
             path.to_string_lossy().hash(&mut hasher);
@@ -689,10 +693,28 @@ fn compute_file_hash() -> String {
     format!("{:x}", hasher.finish())
 }
 
-const POSITIONS_CACHE: &str = "/home/dc/AI/vcf-graph/positions.json";
+fn cache_dir() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("kingraph")
+}
 
-fn load_positions_cache(hash: &str) -> Option<HashMap<String, Position>> {
-    let raw = std::fs::read_to_string(POSITIONS_CACHE).ok()?;
+fn root_hash(root: &Path) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    root.to_string_lossy().hash(&mut hasher);
+    format!("{:x}", hasher.finish())
+}
+
+fn positions_cache_path(root: &Path) -> PathBuf {
+    cache_dir().join(format!("positions-{}.json", root_hash(root)))
+}
+
+fn load_positions_cache(path: &Path, hash: &str) -> Option<HashMap<String, Position>> {
+    let raw = std::fs::read_to_string(path).ok()?;
     let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
     if val.get("hash")?.as_str()? != hash { return None; }
     let pos_obj = val.get("positions")?;
@@ -707,7 +729,7 @@ fn load_positions_cache(hash: &str) -> Option<HashMap<String, Position>> {
     Some(map)
 }
 
-fn save_positions_cache(hash: &str, positions: &HashMap<String, Position>) {
+fn save_positions_cache(path: &Path, root: &Path, hash: &str, positions: &HashMap<String, Position>) {
     let mut obj = serde_json::Map::new();
     for (k, v) in positions {
         let mut p = serde_json::Map::new();
@@ -715,14 +737,16 @@ fn save_positions_cache(hash: &str, positions: &HashMap<String, Position>) {
         p.insert("y".to_string(), serde_json::json!(v.y));
         obj.insert(k.clone(), serde_json::Value::Object(p));
     }
-    let mut root = serde_json::Map::new();
-    root.insert("hash".to_string(), serde_json::json!(hash));
-    root.insert("positions".to_string(), serde_json::Value::Object(obj));
-    let json = serde_json::to_string(&root).unwrap_or_default();
+    let mut body = serde_json::Map::new();
+    body.insert("root".to_string(), serde_json::json!(root.to_string_lossy()));
+    body.insert("hash".to_string(), serde_json::json!(hash));
+    body.insert("positions".to_string(), serde_json::Value::Object(obj));
+    let json = serde_json::to_string(&body).unwrap_or_default();
     // atomic write
-    let tmp = format!("{}.tmp", POSITIONS_CACHE);
+    if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+    let tmp = path.with_extension("json.tmp");
     if std::fs::write(&tmp, &json).is_ok() {
-        let _ = std::fs::rename(&tmp, POSITIONS_CACHE);
+        let _ = std::fs::rename(&tmp, path);
     }
 }
 
@@ -1449,18 +1473,22 @@ async fn main() {
     let _ = save_saved_root(&start);
     println!("Vault start: {}", start.display());
 
-    let db: Db = Arc::new(Mutex::new(load_all()));
-    let db_clone = db.clone();
+    let state: State = Arc::new(Mutex::new(AppState {
+        start: start.clone(),
+        root: start.clone(),
+        db: load_all(&start),
+    }));
+    let state_clone = state.clone();
 
     let addr = SocketAddr::from(([127, 0, 0, 1], 8090));
-    println!("VCF backend listening on http://{}", addr);
+    println!("VCF backend listening on http://{} (root: {})", addr, start.display());
 
     let make_svc = make_service_fn(move |_conn| {
-        let db = db_clone.clone();
+        let state = state_clone.clone();
         async move {
             Ok::<_, hyper::Error>(service_fn(move |req| {
-                let db = db.clone();
-                handle(req, db)
+                let state = state.clone();
+                handle(req, state)
             }))
         }
     });
@@ -1471,7 +1499,7 @@ async fn main() {
     }
 }
 
-async fn handle(req: Request<Body>, db: Db) -> Result<Response<Body>, hyper::Error> {
+async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hyper::Error> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let query = req.uri().query().map(|q| q.to_string());
@@ -1496,22 +1524,24 @@ async fn handle(req: Request<Body>, db: Db) -> Result<Response<Body>, hyper::Err
     // GET /api/layout (optional ?recompute=1 to force recompute)
     if method == Method::GET && path == "/api/layout" {
         let recompute = query.as_deref().unwrap_or("").contains("recompute=1");
-        let hash = compute_file_hash();
+        let root = state.lock().unwrap().root.clone();
+        let cache = positions_cache_path(&root);
+        let hash = compute_file_hash(&root);
         let positions = if !recompute {
-            if let Some(cached) = load_positions_cache(&hash) {
+            if let Some(cached) = load_positions_cache(&cache, &hash) {
                 cached
             } else {
-                let db = db.lock().unwrap();
-                let pos = compute_layout(&db);
-                drop(db);
-                save_positions_cache(&hash, &pos);
+                let st = state.lock().unwrap();
+                let pos = compute_layout(&st.db);
+                drop(st);
+                save_positions_cache(&cache, &root, &hash, &pos);
                 pos
             }
         } else {
-            let db = db.lock().unwrap();
-            let pos = compute_layout(&db);
-            drop(db);
-            save_positions_cache(&hash, &pos);
+            let st = state.lock().unwrap();
+            let pos = compute_layout(&st.db);
+            drop(st);
+            save_positions_cache(&cache, &root, &hash, &pos);
             pos
         };
         return Ok(json_response(StatusCode::OK, &positions));
@@ -1519,8 +1549,8 @@ async fn handle(req: Request<Body>, db: Db) -> Result<Response<Body>, hyper::Err
 
     // GET /api/graph
     if method == Method::GET && path == "/api/graph" {
-        let db = db.lock().unwrap();
-        let g = build_graph(&db);
+        let st = state.lock().unwrap();
+        let g = build_graph(&st.db);
         return Ok(json_response(StatusCode::OK, &g));
     }
 
@@ -1529,15 +1559,15 @@ async fn handle(req: Request<Body>, db: Db) -> Result<Response<Body>, hyper::Err
         let compact = parse_query_param(&query, "compact").as_deref() == Some("1");
         let offset = parse_query_param(&query, "offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         let limit = parse_query_param(&query, "limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
-        let db = db.lock().unwrap();
+        let st = state.lock().unwrap();
         if compact {
-            let mut list: Vec<CompactContact> = db.values().map(to_compact).collect();
+            let mut list: Vec<CompactContact> = st.db.values().map(to_compact).collect();
             list.sort_by(|a, b| a.name.cmp(&b.name));
             let end = (offset + limit).min(list.len());
             let slice = if offset < list.len() { list[offset..end].to_vec() } else { Vec::new() };
             return Ok(json_response(StatusCode::OK, &slice));
         } else {
-            let mut list: Vec<Contact> = db.values().cloned().collect();
+            let mut list: Vec<Contact> = st.db.values().cloned().collect();
             list.sort_by(|a, b| a.name.cmp(&b.name));
             let end = (offset + limit).min(list.len());
             let slice = if offset < list.len() { list[offset..end].to_vec() } else { Vec::new() };
@@ -1547,21 +1577,22 @@ async fn handle(req: Request<Body>, db: Db) -> Result<Response<Body>, hyper::Err
 
     // GET /api/reload  (re-scan the folder)
     if method == Method::GET && path == "/api/reload" {
-        let fresh = load_all();
+        let root = state.lock().unwrap().root.clone();
+        let fresh = load_all(&root);
         {
-            let mut db = db.lock().unwrap();
-            *db = fresh;
+            let mut st = state.lock().unwrap();
+            st.db = fresh;
         }
-        let db = db.lock().unwrap();
-        let list: Vec<&Contact> = db.values().collect();
+        let st = state.lock().unwrap();
+        let list: Vec<&Contact> = st.db.values().collect();
         return Ok(json_response(StatusCode::OK, &list));
     }
 
     // GET /api/contacts/:uid
     if method == Method::GET && path.starts_with("/api/contacts/") {
         let uid = urldecode(&path["/api/contacts/".len()..]);
-        let db = db.lock().unwrap();
-        if let Some(c) = db.get(&uid) {
+        let st = state.lock().unwrap();
+        if let Some(c) = st.db.get(&uid) {
             return Ok(json_response(StatusCode::OK, c));
         }
         return Ok(not_found());
@@ -1570,8 +1601,8 @@ async fn handle(req: Request<Body>, db: Db) -> Result<Response<Body>, hyper::Err
     // GET /api/photo/:uid
     if method == Method::GET && path.starts_with("/api/photo/") {
         let uid = urldecode(&path["/api/photo/".len()..]);
-        let db = db.lock().unwrap();
-        if let Some(c) = db.get(&uid) {
+        let st = state.lock().unwrap();
+        if let Some(c) = st.db.get(&uid) {
             if let Some(b64) = &c.photo_b64 {
                 use base64::Engine;
                 if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
@@ -1597,8 +1628,8 @@ async fn handle(req: Request<Body>, db: Db) -> Result<Response<Body>, hyper::Err
     if method == Method::GET && path == "/api/search" {
         let q = query.as_deref().unwrap_or("").to_lowercase();
         let q = q.strip_prefix("q=").unwrap_or(&q).to_lowercase();
-        let db = db.lock().unwrap();
-        let results: Vec<&Contact> = db.values().filter(|c| {
+        let st = state.lock().unwrap();
+        let results: Vec<&Contact> = st.db.values().filter(|c| {
             if q.is_empty() { return true; }
             c.name.to_lowercase().contains(&q)
                 || c.nickname.to_lowercase().contains(&q)
@@ -1618,8 +1649,8 @@ async fn handle(req: Request<Body>, db: Db) -> Result<Response<Body>, hyper::Err
     {
         let rest = &path["/api/contacts/".len()..path.len() - 4];
         let id = urldecode(rest.trim_end_matches('/'));
-        let mut db = db.lock().unwrap();
-        let Some(existing) = db.get(&id).cloned() else {
+        let mut st = state.lock().unwrap();
+        let Some(existing) = st.db.get(&id).cloned() else {
             return Ok(not_found());
         };
         // Idempotent: a card that already has a real UID is returned unchanged.
@@ -1628,7 +1659,7 @@ async fn handle(req: Request<Body>, db: Db) -> Result<Response<Body>, hyper::Err
         }
         let mut new_uid = generate_uuid_v4();
         let mut guard = 0;
-        while db.contains_key(&new_uid) && guard < 8 {
+        while st.db.contains_key(&new_uid) && guard < 8 {
             new_uid = generate_uuid_v4();
             guard += 1;
         }
@@ -1650,8 +1681,8 @@ async fn handle(req: Request<Body>, db: Db) -> Result<Response<Body>, hyper::Err
         let Some(updated) = parse_vcard(&PathBuf::from(&existing.file_path)) else {
             return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, "reparse error"));
         };
-        db.remove(&id);
-        db.insert(updated.uid.clone(), updated.clone());
+        st.db.remove(&id);
+        st.db.insert(updated.uid.clone(), updated.clone());
         return Ok(json_response(StatusCode::OK, &updated));
     }
 
@@ -1691,8 +1722,8 @@ async fn handle(req: Request<Body>, db: Db) -> Result<Response<Body>, hyper::Err
         } else {
             return Ok(text_response(StatusCode::BAD_REQUEST, "not a jpeg/png"));
         };
-        let mut db = db.lock().unwrap();
-        let Some(existing) = db.get(&id).cloned() else {
+        let mut st = state.lock().unwrap();
+        let Some(existing) = st.db.get(&id).cloned() else {
             return Ok(not_found());
         };
         let raw = match fs::read_to_string(&existing.file_path) {
@@ -1714,8 +1745,8 @@ async fn handle(req: Request<Body>, db: Db) -> Result<Response<Body>, hyper::Err
         let Some(updated) = parse_vcard(&PathBuf::from(&existing.file_path)) else {
             return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, "reparse error"));
         };
-        db.remove(&id);
-        db.insert(updated.uid.clone(), updated.clone());
+        st.db.remove(&id);
+        st.db.insert(updated.uid.clone(), updated.clone());
         return Ok(json_response(StatusCode::OK, &updated));
     }
 
@@ -1727,8 +1758,8 @@ async fn handle(req: Request<Body>, db: Db) -> Result<Response<Body>, hyper::Err
     {
         let rest = &path["/api/contacts/".len()..path.len() - 6];
         let id = urldecode(rest.trim_end_matches('/'));
-        let mut db = db.lock().unwrap();
-        let Some(existing) = db.get(&id).cloned() else {
+        let mut st = state.lock().unwrap();
+        let Some(existing) = st.db.get(&id).cloned() else {
             return Ok(not_found());
         };
         let raw = match fs::read_to_string(&existing.file_path) {
@@ -1749,8 +1780,8 @@ async fn handle(req: Request<Body>, db: Db) -> Result<Response<Body>, hyper::Err
         let Some(updated) = parse_vcard(&PathBuf::from(&existing.file_path)) else {
             return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, "reparse error"));
         };
-        db.remove(&id);
-        db.insert(updated.uid.clone(), updated.clone());
+        st.db.remove(&id);
+        st.db.insert(updated.uid.clone(), updated.clone());
         return Ok(json_response(StatusCode::OK, &updated));
     }
 
@@ -1766,14 +1797,15 @@ async fn handle(req: Request<Body>, db: Db) -> Result<Response<Body>, hyper::Err
         if payload.name.trim().is_empty() {
             return Ok(text_response(StatusCode::BAD_REQUEST, "name required"));
         }
-        let mut db = db.lock().unwrap();
+        let root = state.lock().unwrap().root.clone();
+        let mut st = state.lock().unwrap();
         let mut uid = generate_uuid_v4();
         let mut guard = 0;
-        while db.contains_key(&uid) && guard < 8 {
+        while st.db.contains_key(&uid) && guard < 8 {
             uid = generate_uuid_v4();
             guard += 1;
         }
-        let file_path = PathBuf::from(VCF_DIR).join(format!("{}.vcf", uid));
+        let file_path = root.join(format!("{}.vcf", uid));
         if file_path.exists() {
             return Ok(text_response(StatusCode::CONFLICT, "uid collision"));
         }
@@ -1787,7 +1819,7 @@ async fn handle(req: Request<Body>, db: Db) -> Result<Response<Body>, hyper::Err
                 &format!("write error: {}", e),
             ));
         }
-        db.insert(contact.uid.clone(), contact.clone());
+        st.db.insert(contact.uid.clone(), contact.clone());
         return Ok(json_response(StatusCode::CREATED, &contact));
     }
 
@@ -1804,8 +1836,8 @@ async fn handle(req: Request<Body>, db: Db) -> Result<Response<Body>, hyper::Err
         updated.uid = uid.clone();
         // write file
         {
-            let mut db = db.lock().unwrap();
-            if let Some(existing) = db.get(&uid) {
+            let mut st = state.lock().unwrap();
+            if let Some(existing) = st.db.get(&uid) {
                 updated.file_path = existing.file_path.clone();
             }
             let content = serialize_vcard(&updated);
@@ -1814,7 +1846,7 @@ async fn handle(req: Request<Body>, db: Db) -> Result<Response<Body>, hyper::Err
             }
             // serialize_vcard always writes a UID line, so the card has one now.
             updated.has_uid = !updated.uid.is_empty();
-            db.insert(uid.clone(), updated.clone());
+            st.db.insert(uid.clone(), updated.clone());
         }
         return Ok(json_response(StatusCode::OK, &updated));
     }
@@ -2099,5 +2131,14 @@ mod root_tests {
         save_saved_root(Path::new("/tmp/example")).unwrap();
         assert_eq!(load_saved_root(), Some(PathBuf::from("/tmp/example")));
         std::env::remove_var("XDG_CONFIG_HOME");
+    }
+
+    #[test]
+    fn cache_path_is_stable_and_per_root() {
+        let a = positions_cache_path(Path::new("/home/dc/A"));
+        let b = positions_cache_path(Path::new("/home/dc/B"));
+        assert_ne!(a, b);
+        assert_eq!(a, positions_cache_path(Path::new("/home/dc/A")));
+        assert!(a.file_name().unwrap().to_string_lossy().starts_with("positions-"));
     }
 }
