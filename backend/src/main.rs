@@ -1459,6 +1459,117 @@ fn not_found() -> Response<Body> {
     Response::builder().status(StatusCode::NOT_FOUND).body(Body::empty()).unwrap()
 }
 
+#[derive(Clone, Debug, Serialize)]
+struct FolderEntry {
+    path: String,
+    label: String,
+    depth: usize,
+    contacts: Option<usize>,
+    kind: String,
+}
+
+/// A root is selectable when it is the start folder, its parent, or anything
+/// beneath either. `Path::starts_with` is component-wise, so `/home/dc/AI2`
+/// does not match `/home/dc/AI`.
+fn is_allowed_root(candidate: &Path, start: &Path) -> bool {
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let c = canon(candidate);
+    let s = canon(start);
+    if c == s || c.starts_with(&s) { return true; }
+    match s.parent() {
+        Some(parent) => c.starts_with(parent),
+        None => true,
+    }
+}
+
+/// Counts `.vcf` files per directory, attributing each file to its directory
+/// and every ancestor up to `base`.
+fn count_tree(base: &Path) -> HashMap<PathBuf, usize> {
+    let mut counts: HashMap<PathBuf, usize> = HashMap::new();
+    for entry in WalkDir::new(base).into_iter().filter_map(|e| e.ok()) {
+        let p = entry.path();
+        if !p.extension().map(|e| e == "vcf").unwrap_or(false) { continue; }
+        let mut dir = p.parent();
+        while let Some(d) = dir {
+            *counts.entry(d.to_path_buf()).or_insert(0) += 1;
+            if d == base { break; }
+            dir = d.parent();
+        }
+    }
+    counts
+}
+
+fn folder_listing(start: &Path, root: &Path) -> serde_json::Value {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let start = std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
+    let label_of = |p: &Path| {
+        p.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| p.to_string_lossy().into_owned())
+    };
+
+    let mut counts = count_tree(&root);
+    // The start folder is normally an ancestor of the root; its own count is
+    // only knowable by walking it when it is not inside the root.
+    if start != root && !counts.contains_key(&start) {
+        for (k, v) in count_tree(&start) {
+            counts.entry(k).or_insert(v);
+        }
+    }
+
+    let mut entries: Vec<FolderEntry> = Vec::new();
+    entries.push(FolderEntry {
+        path: root.to_string_lossy().into_owned(),
+        label: label_of(&root),
+        depth: 0,
+        contacts: Some(counts.get(&root).copied().unwrap_or(0)),
+        kind: "root".into(),
+    });
+
+    if start != root {
+        entries.push(FolderEntry {
+            path: start.to_string_lossy().into_owned(),
+            label: label_of(&start),
+            depth: start.strip_prefix(&root).map(|p| p.components().count()).unwrap_or(0),
+            contacts: counts.get(&start).copied(),
+            kind: "start".into(),
+        });
+    }
+
+    if let Some(parent) = root.parent() {
+        if parent != root && parent != start && is_allowed_root(parent, &start) {
+            entries.push(FolderEntry {
+                path: parent.to_string_lossy().into_owned(),
+                label: label_of(parent),
+                depth: 0,
+                contacts: counts.get(parent).copied(),
+                kind: "parent".into(),
+            });
+        }
+    }
+
+    let mut children: Vec<FolderEntry> = counts
+        .iter()
+        .filter(|(p, n)| p.starts_with(&root) && p.as_path() != root.as_path() && **n > 0)
+        .map(|(p, n)| FolderEntry {
+            path: p.to_string_lossy().into_owned(),
+            label: label_of(p),
+            depth: p.strip_prefix(&root).map(|r| r.components().count()).unwrap_or(0),
+            contacts: Some(*n),
+            kind: "child".into(),
+        })
+        .collect();
+    children.sort_by(|a, b| a.path.cmp(&b.path));
+    entries.extend(children);
+
+    serde_json::json!({
+        "start": start.to_string_lossy(),
+        "root": root.to_string_lossy(),
+        "parent": root.parent().map(|p| p.to_string_lossy().into_owned()),
+        "entries": entries,
+    })
+}
+
 #[tokio::main]
 async fn main() {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
@@ -1519,6 +1630,49 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
     // GET /api/health
     if method == Method::GET && path == "/api/health" {
         return Ok(text_response(StatusCode::OK, "ok"));
+    }
+
+    // GET /api/folders  (start folder, parent, and selectable subfolders)
+    if method == Method::GET && path == "/api/folders" {
+        let st = state.lock().unwrap();
+        return Ok(json_response(StatusCode::OK, &folder_listing(&st.start, &st.root)));
+    }
+
+    // POST /api/root  { "path": "/abs/folder" }
+    if method == Method::POST && path == "/api/root" {
+        let body_bytes = hyper::body::to_bytes(req.into_body()).await.unwrap_or_default();
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        #[derive(Deserialize)]
+        struct RootRequest { path: String }
+        let payload: RootRequest = match serde_json::from_str(&body_str) {
+            Ok(v) => v,
+            Err(_) => return Ok(text_response(StatusCode::BAD_REQUEST, "bad json")),
+        };
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+        let requested = expand_tilde(payload.path.trim(), &home);
+        let candidate = match std::fs::canonicalize(&requested) {
+            Ok(p) => p,
+            Err(_) => return Ok(text_response(StatusCode::NOT_FOUND, "folder not found")),
+        };
+        if !candidate.is_dir() {
+            return Ok(text_response(StatusCode::BAD_REQUEST, "not a directory"));
+        }
+        let start = state.lock().unwrap().start.clone();
+        if !is_allowed_root(&candidate, &start) {
+            return Ok(text_response(StatusCode::FORBIDDEN, "folder outside the vault"));
+        }
+        let fresh = load_all(&candidate);
+        let count = fresh.len();
+        {
+            let mut st = state.lock().unwrap();
+            st.root = candidate.clone();
+            st.db = fresh;
+        }
+        let _ = save_saved_root(&candidate);
+        return Ok(json_response(
+            StatusCode::OK,
+            &serde_json::json!({ "root": candidate.to_string_lossy(), "contacts": count }),
+        ));
     }
 
     // GET /api/layout (optional ?recompute=1 to force recompute)
@@ -2140,5 +2294,95 @@ mod root_tests {
         assert_ne!(a, b);
         assert_eq!(a, positions_cache_path(Path::new("/home/dc/A")));
         assert!(a.file_name().unwrap().to_string_lossy().starts_with("positions-"));
+    }
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("kg-f-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn allowed_roots_cover_start_parent_and_descendants() {
+        let start = Path::new("/home/dc/AI/friends");
+        assert!(is_allowed_root(Path::new("/home/dc/AI/friends"), start));
+        assert!(is_allowed_root(Path::new("/home/dc/AI"), start));
+        assert!(is_allowed_root(Path::new("/home/dc/AI/friends/group"), start));
+        assert!(is_allowed_root(Path::new("/home/dc/AI/other"), start));
+        assert!(!is_allowed_root(Path::new("/etc"), start));
+        assert!(!is_allowed_root(Path::new("/home/dc/AI2"), start));
+    }
+
+    #[test]
+    fn counts_cards_recursively_and_skips_empty_dirs() {
+        let base = tmp("counts");
+        let root = base.join("vault");
+        for d in ["", "group", "group/backup", "empty"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("a.vcf"), "x").unwrap();
+        std::fs::write(root.join("group/b.vcf"), "x").unwrap();
+        std::fs::write(root.join("group/backup/c.vcf"), "x").unwrap();
+
+        let listing = folder_listing(&root, &root);
+        let entries = listing["entries"].as_array().unwrap();
+        let find = |suffix: &str| {
+            let want = root.join(suffix).canonicalize().unwrap().to_string_lossy().into_owned();
+            entries.iter().find(|e| e["path"] == want).unwrap()
+        };
+        assert_eq!(find("")["contacts"], 3);
+        assert_eq!(find("group")["contacts"], 2);
+        assert_eq!(find("group/backup")["contacts"], 1);
+        assert!(entries.iter().all(|e| e["label"] != "empty"));
+    }
+
+    #[test]
+    fn empty_root_lists_itself_with_zero() {
+        let base = tmp("empty");
+        let listing = folder_listing(&base, &base);
+        let entries = listing["entries"].as_array().unwrap();
+        // The root, plus the parent navigation entry when it is selectable.
+        assert_eq!(entries[0]["kind"], "root");
+        assert_eq!(entries[0]["contacts"], 0);
+        assert!(entries.len() <= 2);
+    }
+
+    #[test]
+    fn listing_a_subfolder_only_lists_its_own_children() {
+        let base = tmp("subtree");
+        let vault = base.join("vault");
+        let group = vault.join("group");
+        std::fs::create_dir_all(&group).unwrap();
+        std::fs::create_dir_all(vault.join("other")).unwrap();
+        std::fs::write(vault.join("other/a.vcf"), "x").unwrap();
+        std::fs::write(group.join("b.vcf"), "x").unwrap();
+
+        let listing = folder_listing(&vault, &group);
+        let entries = listing["entries"].as_array().unwrap();
+        assert_eq!(entries[0]["contacts"], 1, "the subfolder's own count must not include the start walk twice");
+        assert!(entries.iter().any(|e| e["kind"] == "start" && e["contacts"] == 2));
+        assert!(!entries.iter().any(|e| e["label"] == "other"));
+        assert!(entries.iter().all(|e| {
+            e["kind"] != "child"
+                || e["path"].as_str().unwrap().starts_with(group.to_str().unwrap())
+        }));
+    }
+
+    #[test]
+    fn unicode_dir_names_are_listed() {
+        let base = tmp("unicode");
+        let root = base.join("vault");
+        let child = root.join("家人 卡片");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(child.join("a.vcf"), "x").unwrap();
+        let listing = folder_listing(&root, &root);
+        let entries = listing["entries"].as_array().unwrap();
+        assert!(entries.iter().any(|e| e["label"] == "家人 卡片"));
     }
 }
