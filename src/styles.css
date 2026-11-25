@@ -274,7 +274,7 @@ section h2 .soft { opacity: .7; }
   display: flex;
   align-items: center;
   gap: 7px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   margin: -4px 0 12px;
 }
 .uid-label {
@@ -305,6 +305,11 @@ section h2 .soft { opacity: .7; }
 .uid-box:disabled { opacity: .6; cursor: default; }
 .uid-note { font-size: 11px; color: var(--accent); }
 .uid-note.error { color: var(--danger); }
+.vcard-box { min-width: 0; flex-shrink: 0; }
+.vcard-path { white-space: nowrap; }
+.qr-block { margin: 0 0 12px; }
+.qr-code { display: inline-block; padding: 8px; background: #fff; border-radius: 8px; line-height: 0; }
+.qr-block .hint { margin-top: 6px; }
 .avatar {
   border-radius: 50%;
   object-fit: cover;
@@ -373,6 +378,12 @@ section h2 .soft { opacity: .7; }
   color: #c3cedb;
   white-space: pre-wrap;
 }
+.note-editor textarea { width: 100%; resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.att-list { display: flex; flex-direction: column; gap: 6px; }
+.att-file { display: flex; justify-content: space-between; gap: 10px; padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px; color: var(--text); text-decoration: none; font-size: 12px; background: var(--panel-2); }
+.att-file:hover { border-color: var(--accent); }
+.att-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.att-meta { color: var(--muted); flex: none; }
 .muted-p { color: var(--muted); font-size: 13px; }
 .member-btn {
   display: flex;

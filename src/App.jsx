@@ -188,7 +188,7 @@ export default function App () {
           return { ...s, personId: saved.uid, id: 'p:' + saved.uid }
         })
       }
-      setError(null)
+      setError(saved?.attachment_move_conflict || null)
       return saved
     } catch (e) {
       setError('UID creation failed: ' + e.message)

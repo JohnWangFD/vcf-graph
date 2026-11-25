@@ -41,6 +41,14 @@ pub struct PhotoUpload {
     pub photo_type: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct PrivateField {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub value: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Contact {
     pub id: String,
@@ -67,6 +75,8 @@ pub struct Contact {
     pub addresses: Vec<Address>,
     pub categories: Vec<String>,
     pub related: Vec<String>,
+    #[serde(default)]
+    pub private_fields: Vec<PrivateField>,
     pub extras: Vec<String>,
     // raw preserved for photo serving
     pub photo_b64: Option<String>,
@@ -180,6 +190,7 @@ fn parse_vcard(path: &PathBuf) -> Option<Contact> {
     let mut note = String::new();
     let mut url = String::new();
     let mut related: Vec<String> = Vec::new();
+    let mut private_fields: Vec<PrivateField> = Vec::new();
     let mut extras: Vec<String> = Vec::new();
 
     for line in &lines {
@@ -264,6 +275,9 @@ fn parse_vcard(path: &PathBuf) -> Option<Contact> {
                 related.push(value.trim().to_string());
             }
             "VERSION" | "BEGIN" | "END" | "REV" => {}
+            k if k.starts_with("X-") => {
+                private_fields.push(PrivateField { key: key_name.to_string(), value: value.trim().to_string() });
+            }
             _ => {
                 extras.push(line.clone());
             }
@@ -306,6 +320,7 @@ fn parse_vcard(path: &PathBuf) -> Option<Contact> {
         addresses,
         categories,
         related,
+        private_fields,
         extras,
         photo_b64,
         photo_type,
@@ -605,6 +620,7 @@ fn new_contact_from (uid: String, file_path: PathBuf, p: &NewContact) -> Option<
         addresses: Vec::new(),
         categories: normalize_categories(&p.categories),
         related: Vec::new(),
+        private_fields: Vec::new(),
         extras: Vec::new(),
         photo_b64: None,
         photo_type: None,
@@ -646,6 +662,13 @@ fn serialize_vcard(c: &Contact) -> String {
     if !c.url.is_empty() { out.push_str(&format!("URL:{}\n", c.url)); }
     for r in &c.related {
         out.push_str(&format!("RELATED:{}\n", r));
+    }
+    for pf in &c.private_fields {
+        let key = pf.key.trim().to_uppercase();
+        let value = pf.value.trim();
+        if !key.is_empty() && !value.is_empty() {
+            out.push_str(&format!("{}:{}\n", key, value));
+        }
     }
     if let (Some(b64), Some(ty)) = (&c.photo_b64, &c.photo_type) {
         out.push_str(&format!("PHOTO;ENCODING=b;TYPE={}:{}\n", ty.to_uppercase(), b64));
@@ -748,6 +771,151 @@ fn save_positions_cache(path: &Path, root: &Path, hash: &str, positions: &HashMa
     if std::fs::write(&tmp, &json).is_ok() {
         let _ = std::fs::rename(&tmp, path);
     }
+}
+
+fn attachments_root(vault_root: &Path) -> PathBuf {
+    vault_root.join("attachments")
+}
+
+fn person_attachments_dir(vault_root: &Path, uid: &str) -> PathBuf {
+    attachments_root(vault_root).join(uid)
+}
+
+/// Validates a single attachment filename. Rejects path separators, traversal,
+/// control chars, and empty names. The returned name is the trimmed original.
+fn safe_attachment_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("empty name".to_string());
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err("invalid name".to_string());
+    }
+    if trimmed.chars().any(|c| c == '/' || c == '\\' || c == '\0' || c == '\n' || c == '\r') {
+        return Err("invalid name".to_string());
+    }
+    if trimmed.contains("..") {
+        // conservative: reject any .. component-like sequence
+        if Path::new(trimmed).components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            return Err("invalid name".to_string());
+        }
+    }
+    // Only a plain filename, no directories.
+    if Path::new(trimmed).components().count() != 1 {
+        return Err("invalid name".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Resolves an attachment path and ensures it stays inside the person's
+/// attachment directory. The file must exist for canonicalization; use
+/// `person_attachments_dir(...).join(safe_name)` for writes after validation.
+fn resolve_attachment_path(vault_root: &Path, uid: &str, name: &str) -> Result<PathBuf, String> {
+    let safe = safe_attachment_name(name)?;
+    let dir = person_attachments_dir(vault_root, uid);
+    let dir_canon = std::fs::canonicalize(&dir).map_err(|_| "attachment folder not found".to_string())?;
+    let full = dir_canon.join(&safe);
+    let canon = std::fs::canonicalize(&full).map_err(|_| "attachment not found".to_string())?;
+    if !canon.starts_with(&dir_canon) {
+        return Err("invalid path".to_string());
+    }
+    if !canon.is_file() {
+        return Err("not a file".to_string());
+    }
+    Ok(canon)
+}
+
+fn attachment_content_type(name: &str) -> &'static str {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "md" | "markdown" => "text/markdown; charset=utf-8",
+        "txt" => "text/plain; charset=utf-8",
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "xml" => "application/xml; charset=utf-8",
+        "csv" => "text/csv; charset=utf-8",
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "mp3" => "audio/mpeg",
+        "mp4" => "video/mp4",
+        "wav" => "audio/wav",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+fn attachment_list_for(vault_root: &Path, uid: &str) -> serde_json::Value {
+    let dir = person_attachments_dir(vault_root, uid);
+    let note_path = dir.join("note.md");
+    let note = if note_path.is_file() {
+        let meta = std::fs::metadata(&note_path).ok();
+        serde_json::json!({
+            "exists": true,
+            "name": "note.md",
+            "size": meta.as_ref().map(|m| m.len()).unwrap_or(0),
+            "mtime": meta.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0),
+        })
+    } else {
+        serde_json::json!({ "exists": false, "name": "note.md", "size": 0, "mtime": 0 })
+    };
+
+    let mut files: Vec<serde_json::Value> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.filter_map(|e| e.ok()) {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "note.md" { continue; }
+            if name.starts_with('.') { continue; }
+            let Ok(ft) = entry.file_type() else { continue };
+            if !ft.is_file() { continue; }
+            let meta = std::fs::metadata(&path).ok();
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let mtime = meta.and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs()).unwrap_or(0);
+            files.push(serde_json::json!({
+                "name": name,
+                "size": size,
+                "mtime": mtime,
+                "type": attachment_content_type(&entry.file_name().to_string_lossy()),
+            }));
+        }
+    }
+    files.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
+
+    let rel_dir = Path::new("attachments").join(uid);
+    serde_json::json!({
+        "uid": uid,
+        "dir": rel_dir.to_string_lossy(),
+        "note": note,
+        "files": files,
+    })
+}
+
+/// Moves `attachments/<old_id>` to `attachments/<new_uid>` when the old exists
+/// and the new does not. Returns Ok(true) if moved, Ok(false) if nothing to do,
+/// Err("conflict") if both exist.
+fn move_attachments_dir(vault_root: &Path, old_id: &str, new_uid: &str) -> Result<bool, String> {
+    if old_id == new_uid { return Ok(false); }
+    let old_dir = person_attachments_dir(vault_root, old_id);
+    let new_dir = person_attachments_dir(vault_root, new_uid);
+    if !old_dir.exists() { return Ok(false); }
+    if new_dir.exists() { return Err("conflict".to_string()); }
+    if let Some(parent) = new_dir.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&old_dir, &new_dir).map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 // Place `count` items in concentric rings, returning offsets relative to a center.
@@ -1742,14 +1910,17 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
         return Ok(json_response(StatusCode::OK, &list));
     }
 
-    // GET /api/contacts/:uid
+    // GET /api/contacts/:uid  (exact, no subpath)
     if method == Method::GET && path.starts_with("/api/contacts/") {
-        let uid = urldecode(&path["/api/contacts/".len()..]);
-        let st = state.lock().unwrap();
-        if let Some(c) = st.db.get(&uid) {
-            return Ok(json_response(StatusCode::OK, c));
+        let rest = &path["/api/contacts/".len()..];
+        if !rest.contains('/') {
+            let uid = urldecode(rest);
+            let st = state.lock().unwrap();
+            if let Some(c) = st.db.get(&uid) {
+                return Ok(json_response(StatusCode::OK, c));
+            }
+            return Ok(not_found());
         }
-        return Ok(not_found());
     }
 
     // GET /api/photo/:uid
@@ -1835,9 +2006,23 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
         let Some(updated) = parse_vcard(&PathBuf::from(&existing.file_path)) else {
             return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, "reparse error"));
         };
+        let root = st.root.clone();
+        let old_id = id.clone();
         st.db.remove(&id);
         st.db.insert(updated.uid.clone(), updated.clone());
-        return Ok(json_response(StatusCode::OK, &updated));
+        let mut v = serde_json::to_value(&updated).unwrap_or_else(|_| serde_json::json!({}));
+        match move_attachments_dir(&root, &old_id, &updated.uid) {
+            Ok(_) => {}
+            Err(e) if e == "conflict" => {
+                v["attachment_move_conflict"] = serde_json::json!(
+                    format!("Attachment folder exists for both {} and {}; kept old folder in place", old_id, updated.uid)
+                );
+            }
+            Err(e) => {
+                v["attachment_move_conflict"] = serde_json::json!(format!("Attachment move failed: {}", e));
+            }
+        }
+        return Ok(json_response(StatusCode::OK, &v));
     }
 
     // POST /api/contacts/:id/photo -- replace the photo, editing only the PHOTO line
@@ -1939,6 +2124,114 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
         return Ok(json_response(StatusCode::OK, &updated));
     }
 
+    // ---- Attachments / note (convention: <root>/attachments/<uid>/) ----
+    if path.starts_with("/api/contacts/") {
+        let rest = &path["/api/contacts/".len()..];
+        // GET/PUT /api/contacts/:id/note
+        if rest.ends_with("/note") && rest.len() > "/note".len() {
+            let id = urldecode(rest[..rest.len() - "/note".len()].trim_end_matches('/'));
+            let (root, contact_uid) = {
+                let st = state.lock().unwrap();
+                let Some(c) = st.db.get(&id) else { return Ok(not_found()); };
+                (st.root.clone(), c.uid.clone())
+            };
+            if method == Method::GET {
+                let note_path = person_attachments_dir(&root, &contact_uid).join("note.md");
+                if note_path.is_file() {
+                    let content = std::fs::read_to_string(&note_path).unwrap_or_default();
+                    return Ok(json_response(StatusCode::OK, &serde_json::json!({ "exists": true, "content": content })));
+                }
+                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "exists": false, "content": "" })));
+            }
+            if method == Method::PUT {
+                let body_bytes = hyper::body::to_bytes(req.into_body()).await.unwrap_or_default();
+                #[derive(Deserialize)]
+                struct NoteBody { content: String }
+                let body: NoteBody = match serde_json::from_slice(&body_bytes) {
+                    Ok(b) => b,
+                    Err(_) => return Ok(text_response(StatusCode::BAD_REQUEST, "bad json")),
+                };
+                let dir = person_attachments_dir(&root, &contact_uid);
+                if let Err(e) = std::fs::create_dir_all(&dir) {
+                    return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("write error: {}", e)));
+                }
+                let note_path = dir.join("note.md");
+                if let Err(e) = std::fs::write(&note_path, body.content.as_bytes()) {
+                    return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("write error: {}", e)));
+                }
+                let size = std::fs::metadata(&note_path).map(|m| m.len()).unwrap_or(0);
+                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": true, "size": size })));
+            }
+        }
+
+        // /api/contacts/:id/attachments...
+        if let Some(after) = rest.strip_suffix("/attachments/open-folder").filter(|s| !s.is_empty()) {
+            if method == Method::POST {
+                let id = urldecode(after.trim_end_matches('/'));
+                let (root, contact_uid) = {
+                    let st = state.lock().unwrap();
+                    let Some(c) = st.db.get(&id) else { return Ok(not_found()); };
+                    (st.root.clone(), c.uid.clone())
+                };
+                let dir = person_attachments_dir(&root, &contact_uid);
+                if let Err(e) = std::fs::create_dir_all(&dir) {
+                    return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("folder error: {}", e)));
+                }
+                let dir_canon = match std::fs::canonicalize(&dir) {
+                    Ok(p) => p,
+                    Err(e) => return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("folder error: {}", e))),
+                };
+                let status = std::process::Command::new("xdg-open").arg(&dir_canon).status();
+                match status {
+                    Ok(s) if s.success() => return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": true, "path": dir_canon.to_string_lossy() }))),
+                    Ok(s) => return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("xdg-open exited with {}", s))),
+                    Err(e) => return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("xdg-open failed: {}", e))),
+                }
+            }
+        }
+
+        // GET /api/contacts/:id/attachments  (list) or /attachments/<name> (serve)
+        if let Some(after) = rest.find("/attachments").map(|i| &rest[i + "/attachments".len()..]) {
+            let before = &rest[..rest.find("/attachments").unwrap()];
+            let id = urldecode(before.trim_end_matches('/'));
+            let (root, contact_uid) = {
+                let st = state.lock().unwrap();
+                let Some(c) = st.db.get(&id) else { return Ok(not_found()); };
+                (st.root.clone(), c.uid.clone())
+            };
+            if after.is_empty() || after == "/" {
+                if method == Method::GET {
+                    return Ok(json_response(StatusCode::OK, &attachment_list_for(&root, &contact_uid)));
+                }
+            } else if let Some(name_raw) = after.strip_prefix('/') {
+                if method == Method::GET {
+                    let name = urldecode(name_raw);
+                    let path = match resolve_attachment_path(&root, &contact_uid, &name) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let status = if e == "attachment not found" || e == "attachment folder not found" { StatusCode::NOT_FOUND } else { StatusCode::BAD_REQUEST };
+                            return Ok(text_response(status, &e));
+                        }
+                    };
+                    let bytes = match std::fs::read(&path) {
+                        Ok(b) => b,
+                        Err(_) => return Ok(text_response(StatusCode::NOT_FOUND, "attachment not found")),
+                    };
+                    let ct = attachment_content_type(&name);
+                    let resp = Response::builder()
+                        .status(StatusCode::OK)
+                        .header("Content-Type", ct)
+                        .header("X-Content-Type-Options", "nosniff")
+                        .header("Cache-Control", "no-store")
+                        .header("Access-Control-Allow-Origin", "*")
+                        .body(Body::from(bytes))
+                        .unwrap();
+                    return Ok(resp);
+                }
+            }
+        }
+    }
+
     // PUT /api/contacts/:uid
     // POST /api/contacts  (create a card; the server assigns the UUID and file)
     if method == Method::POST && path == "/api/contacts" {
@@ -1978,7 +2271,11 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
     }
 
     if method == Method::PUT && path.starts_with("/api/contacts/") {
-        let uid = urldecode(&path["/api/contacts/".len()..]);
+        let rest = &path["/api/contacts/".len()..];
+        if rest.contains('/') {
+            return Ok(not_found());
+        }
+        let uid = urldecode(rest);
         let body_bytes = hyper::body::to_bytes(req.into_body()).await.unwrap_or_default();
         let body_str = String::from_utf8_lossy(&body_bytes);
         let updated: Contact = match serde_json::from_str(&body_str) {
@@ -2384,5 +2681,108 @@ mod folder_tests {
         let listing = folder_listing(&root, &root);
         let entries = listing["entries"].as_array().unwrap();
         assert!(entries.iter().any(|e| e["label"] == "家人 卡片"));
+    }
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("kg-att-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn safe_name_rejects_traversal_and_separators() {
+        assert!(safe_attachment_name("").is_err());
+        assert!(safe_attachment_name(".").is_err());
+        assert!(safe_attachment_name("..").is_err());
+        assert!(safe_attachment_name("../x").is_err());
+        assert!(safe_attachment_name("a/b").is_err());
+        assert!(safe_attachment_name("a\\b").is_err());
+        assert!(safe_attachment_name("a\0b").is_err());
+        assert_eq!(safe_attachment_name(" note.md ").unwrap(), "note.md");
+        assert_eq!(safe_attachment_name("lab result.pdf").unwrap(), "lab result.pdf");
+    }
+
+    #[test]
+    fn resolve_rejects_missing_and_traversal() {
+        let root = tmp("resolve");
+        let uid = "u1";
+        let dir = person_attachments_dir(&root, uid);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ok.txt"), "hi").unwrap();
+
+        let p = resolve_attachment_path(&root, uid, "ok.txt").unwrap();
+        assert!(p.ends_with("ok.txt"));
+
+        assert!(resolve_attachment_path(&root, uid, "../ok.txt").is_err());
+        assert!(resolve_attachment_path(&root, uid, "missing.txt").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_rejects_symlink_escape() {
+        use std::os::unix::fs::symlink;
+        let root = tmp("symlink");
+        let uid = "u1";
+        let dir = person_attachments_dir(&root, uid);
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = root.join("secret.txt");
+        std::fs::write(&outside, "secret").unwrap();
+        symlink(&outside, dir.join("leak.txt")).unwrap();
+        let err = resolve_attachment_path(&root, uid, "leak.txt").unwrap_err();
+        assert!(err.contains("invalid") || err.contains("not found") || err.contains("folder"));
+    }
+
+    #[test]
+    fn list_includes_note_and_files() {
+        let root = tmp("list");
+        let uid = "u1";
+        let dir = person_attachments_dir(&root, uid);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("note.md"), "# hi").unwrap();
+        std::fs::write(dir.join("b.pdf"), "pdf").unwrap();
+        std::fs::write(dir.join("a.png"), "png").unwrap();
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(dir.join(".hidden"), "x").unwrap();
+
+        let v = attachment_list_for(&root, uid);
+        assert_eq!(v["note"]["exists"], true);
+        let files = v["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["name"], "a.png");
+        assert_eq!(files[1]["name"], "b.pdf");
+    }
+
+    #[test]
+    fn move_attachments_moves_when_target_missing() {
+        let root = tmp("move");
+        let old = person_attachments_dir(&root, "old");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("note.md"), "n").unwrap();
+        let moved = move_attachments_dir(&root, "old", "new").unwrap();
+        assert!(moved);
+        assert!(!old.exists());
+        assert!(person_attachments_dir(&root, "new").join("note.md").exists());
+    }
+
+    #[test]
+    fn move_attachments_conflicts_when_target_exists() {
+        let root = tmp("conflict");
+        std::fs::create_dir_all(person_attachments_dir(&root, "old")).unwrap();
+        std::fs::create_dir_all(person_attachments_dir(&root, "new")).unwrap();
+        let err = move_attachments_dir(&root, "old", "new").unwrap_err();
+        assert_eq!(err, "conflict");
+    }
+
+    #[test]
+    fn move_attachments_noop_when_missing() {
+        let root = tmp("noop");
+        let moved = move_attachments_dir(&root, "old", "new").unwrap();
+        assert!(!moved);
     }
 }

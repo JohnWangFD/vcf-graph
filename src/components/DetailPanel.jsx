@@ -1,7 +1,37 @@
 import { useEffect, useRef, useState } from 'react'
-import { fetchContact } from '../lib/api.js'
+import QRCode from 'react-qr-code'
+import { fetchAttachments, fetchContact, fetchNote, openAttachmentFolder, saveNote, attachmentUrl } from '../lib/api.js'
 import { fileToSquareJpeg } from '../lib/image.js'
+import { contactToVcardQr } from '../lib/vcard.js'
 import CategoryPicker from './CategoryPicker.jsx'
+
+const DEFAULT_PRIVATE_FIELDS = [
+  ['X-POWER', 'Power'],
+  ['X-EDUCATION', 'Education'],
+  ['X-BIRTHPLACE', 'Birthplace'],
+  ['X-ID', 'ID'],
+  ['X-PASSPORT', 'Passport'],
+  ['X-WECHAT', 'WeChat'],
+  ['X-XCOM', 'X.com'],
+]
+
+function normalizePrivateFields (fields) {
+  const list = Array.isArray(fields) ? fields.map(f => ({ key: String(f?.key || '').trim().toUpperCase(), value: String(f?.value ?? '') })) : []
+  const byKey = new Map()
+  for (const f of list) {
+    if (!f.key) continue
+    if (!byKey.has(f.key)) byKey.set(f.key, f.value)
+  }
+  const out = DEFAULT_PRIVATE_FIELDS.map(([key]) => ({ key, value: byKey.get(key) ?? '' }))
+  for (const [key, value] of byKey.entries()) {
+    if (!DEFAULT_PRIVATE_FIELDS.some(([k]) => k === key)) out.push({ key, value })
+  }
+  return out
+}
+
+function privateFieldLabel (key) {
+  return DEFAULT_PRIVATE_FIELDS.find(([k]) => k === key)?.[1] || key
+}
 
 function Avatar ({ contact, size = 48 }) {
   if (contact.photo) {
@@ -44,14 +74,39 @@ async function copyToClipboard (text) {
 export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, onSave, onSavePhoto, onCreateUid, saving }) {
   const [draft, setDraft] = useState(null)
   const [editing, setEditing] = useState(false)
+  const [showPrivate, setShowPrivate] = useState(false)
   const [uidCopied, setUidCopied] = useState(false)
   const [uidBusy, setUidBusy] = useState(false)
   const [uidError, setUidError] = useState('')
+  const [vcardCopied, setVcardCopied] = useState(false)
   const [photoBusy, setPhotoBusy] = useState(false)
   const [photoError, setPhotoError] = useState('')
+  const [attachments, setAttachments] = useState(null)
+  const [attLoading, setAttLoading] = useState(false)
+  const [attError, setAttError] = useState('')
+  const [noteOpen, setNoteOpen] = useState(false)
+  const [noteDraft, setNoteDraft] = useState('')
+  const [noteSaving, setNoteSaving] = useState(false)
+  const [noteError, setNoteError] = useState('')
   const uidTimer = useRef(null)
+  const vcardTimer = useRef(null)
   const photoInputRef = useRef(null)
   const lastPersonRef = useRef(null)
+
+  const loadAttachments = async (id) => {
+    if (!id) { setAttachments(null); return }
+    setAttLoading(true)
+    setAttError('')
+    try {
+      const data = await fetchAttachments(id)
+      setAttachments(data)
+    } catch (e) {
+      setAttError(e.message || 'Failed to load attachments')
+      setAttachments(null)
+    } finally {
+      setAttLoading(false)
+    }
+  }
 
   useEffect(() => {
     let cancelled = false
@@ -64,16 +119,23 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
     if (personId) {
       if (!changed) return
       const c = graph.contactById.get(personId)
-      setDraft(c ? { ...c, categories: [...(c.categories || [])] } : null)
+      setDraft(c ? { ...c, categories: [...(c.categories || [])], private_fields: normalizePrivateFields(c.private_fields) } : null)
       setEditing(false)
+      setNoteOpen(false)
+      setNoteDraft('')
+      setNoteError('')
+      setAttachments(null)
+      loadAttachments(personId)
       // fetch full contact details (D3: compact graph may not have all fields)
       fetchContact(personId).then(full => {
         if (cancelled) return
-        setDraft(prev => ({ ...(prev || {}), ...full, categories: [...(full.categories || [])] }))
+        setDraft(prev => ({ ...(prev || {}), ...full, categories: [...(full.categories || [])], private_fields: normalizePrivateFields(full.private_fields ?? prev?.private_fields) }))
       }).catch(() => {})
     } else {
       setDraft(null)
       setEditing(false)
+      setAttachments(null)
+      setNoteOpen(false)
     }
     return () => { cancelled = true }
   }, [selected, graph])
@@ -81,11 +143,16 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
   useEffect(() => {
     setUidCopied(false)
     setUidError('')
+    setVcardCopied(false)
     setPhotoError('')
     setPhotoBusy(false)
+    setShowPrivate(false)
   }, [selected?.personId])
 
-  useEffect(() => () => { if (uidTimer.current) clearTimeout(uidTimer.current) }, [])
+  useEffect(() => () => {
+    if (uidTimer.current) clearTimeout(uidTimer.current)
+    if (vcardTimer.current) clearTimeout(vcardTimer.current)
+  }, [])
 
   // Picks a file, converts it to 400x400 JPEG locally, then saves just the
   // PHOTO line. The saved card is merged into the draft so a later Save of
@@ -104,7 +171,7 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
     try {
       const photo = await fileToSquareJpeg(file)
       const saved = await onSavePhoto(draft.uid || draft.id, photo)
-      setDraft(d => ({ ...d, ...saved, categories: [...(saved.categories || [])] }))
+      setDraft(d => ({ ...d, ...saved, categories: [...(saved.categories || [])], private_fields: normalizePrivateFields(saved.private_fields ?? d?.private_fields) }))
     } catch (err) {
       setPhotoError(err.message || 'Photo update failed')
     } finally {
@@ -139,6 +206,54 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
     setUidCopied(true)
     if (uidTimer.current) clearTimeout(uidTimer.current)
     uidTimer.current = setTimeout(() => setUidCopied(false), 1600)
+  }
+
+  const handleVcardClick = async () => {
+    const p = draft?.file_path
+    if (!p) return
+    const ok = await copyToClipboard(p)
+    if (!ok) return
+    setVcardCopied(true)
+    if (vcardTimer.current) clearTimeout(vcardTimer.current)
+    vcardTimer.current = setTimeout(() => setVcardCopied(false), 1600)
+  }
+
+  const openNote = async () => {
+    if (!draft?.uid) return
+    setNoteError('')
+    try {
+      const n = await fetchNote(draft.uid)
+      setNoteDraft(n.content || '')
+      setNoteOpen(true)
+    } catch (e) {
+      setNoteError(e.message || 'Failed to load note')
+    }
+  }
+
+  const saveNoteHandler = async () => {
+    if (!draft?.uid) return
+    setNoteSaving(true)
+    setNoteError('')
+    try {
+      await saveNote(draft.uid, noteDraft)
+      setNoteOpen(false)
+      await loadAttachments(draft.uid)
+    } catch (e) {
+      setNoteError(e.message || 'Failed to save note')
+    } finally {
+      setNoteSaving(false)
+    }
+  }
+
+  const openFolderHandler = async () => {
+    if (!draft?.uid) return
+    setAttError('')
+    try {
+      await openAttachmentFolder(draft.uid)
+      await loadAttachments(draft.uid)
+    } catch (e) {
+      setAttError(e.message || 'Failed to open folder')
+    }
   }
 
   if (!selected) return null
@@ -178,6 +293,7 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
 
   if (selected.kind !== 'person' || !draft) return null
 
+  const vcardQr = contactToVcardQr(draft)
   const update = (field, value) => setDraft(d => ({ ...d, [field]: value }))
 
   const handleSave = async () => {
@@ -251,15 +367,22 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
         )}
         {uidCopied && <span className="uid-note">Copied</span>}
         {uidError && <span className="uid-note error">{uidError}</span>}
+        {draft.file_path && (
+          <button
+            className={'uid-box vcard-box' + (vcardCopied ? ' copied' : '')}
+            onClick={handleVcardClick}
+            title={`${draft.file_path}\nClick to copy VCF path`}
+          >
+            <span className="vcard-path">vcf</span>
+            <span className="uid-icon">{vcardCopied ? '✓' : '⧉'}</span>
+          </button>
+        )}
+        {!editing && (
+          <button className="btn sm primary" onClick={() => setEditing(true)}>Edit</button>
+        )}
       </div>
 
       {photoError && <div className="photo-error">{photoError}</div>}
-
-      {!editing && (
-        <div className="btn-row" style={{ marginBottom: 12 }}>
-          <button className="btn primary" onClick={() => setEditing(true)}>Edit</button>
-        </div>
-      )}
 
       {editing && (
         <div className="edit-form">
@@ -293,9 +416,28 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
             value={draft.categories || []}
             onChange={cats => setDraft(d => ({ ...d, categories: cats }))}
           />
+          <label>Private fields</label>
+          {normalizePrivateFields(draft.private_fields).map(f => (
+            <div key={f.key} style={{ marginBottom: 8 }}>
+              <label style={{ fontSize: 11, opacity: 0.8 }}>{privateFieldLabel(f.key)}</label>
+              <input
+                className="edit-input"
+                value={f.value}
+                onChange={e => {
+                  const value = e.target.value
+                  setDraft(d => {
+                    const list = normalizePrivateFields(d.private_fields)
+                    const idx = list.findIndex(x => x.key === f.key)
+                    if (idx >= 0) list[idx] = { ...list[idx], value }
+                    return { ...d, private_fields: list }
+                  })
+                }}
+              />
+            </div>
+          ))}
           <div className="btn-row" style={{ marginTop: 12 }}>
             <button className="btn primary" onClick={handleSave} disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
-            <button className="btn" onClick={() => { setDraft(graph.contactById.get(selected.personId)); setEditing(false) }}>Cancel</button>
+            <button className="btn" onClick={() => { const c = graph.contactById.get(selected.personId); setDraft(c ? { ...c, categories: [...(c.categories || [])], private_fields: normalizePrivateFields(c.private_fields) } : null); setEditing(false) }}>Cancel</button>
           </div>
         </div>
       )}
@@ -339,12 +481,90 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
               <div className="note">{draft.note}</div>
             </div>
           )}
+
+          <div className="kv attachments">
+            <h4>Attachments</h4>
+            {!(draft.has_uid && draft.uid) ? (
+              <div className="hint">Create a UID to enable attachments.</div>
+            ) : (
+              <>
+                <div className="btn-row" style={{ marginBottom: 8 }}>
+                  <button className="btn sm" onClick={openNote}>{attachments?.note?.exists ? 'Edit note' : 'Add note'}</button>
+                  <button className="btn sm" onClick={openFolderHandler}>Open folder</button>
+                  <button className="btn sm" onClick={() => loadAttachments(draft.uid)} disabled={attLoading}>{attLoading ? '…' : 'Refresh'}</button>
+                </div>
+                {attError && <div className="photo-error">{attError}</div>}
+                {noteError && <div className="photo-error">{noteError}</div>}
+                {noteOpen && (
+                  <div className="note-editor">
+                    <textarea
+                      className="edit-input"
+                      rows={8}
+                      value={noteDraft}
+                      onChange={e => setNoteDraft(e.target.value)}
+                      placeholder="Write markdown note…"
+                    />
+                    <div className="btn-row" style={{ marginTop: 8 }}>
+                      <button className="btn sm primary" onClick={saveNoteHandler} disabled={noteSaving}>{noteSaving ? 'Saving…' : 'Save note'}</button>
+                      <button className="btn sm" onClick={() => { setNoteOpen(false); setNoteError('') }}>Cancel</button>
+                    </div>
+                  </div>
+                )}
+                {attachments?.files?.length > 0 ? (
+                  <div className="att-list">
+                    {attachments.files.map(f => (
+                      <a
+                        key={f.name}
+                        className="att-file"
+                        href={attachmentUrl(draft.uid, f.name)}
+                        target="_blank"
+                        rel="noreferrer"
+                        title={f.name}
+                      >
+                        <span className="att-name">{f.name}</span>
+                        <span className="att-meta">{Math.ceil((f.size || 0) / 1024)} KB</span>
+                      </a>
+                    ))}
+                  </div>
+                ) : (
+                  !attLoading && <div className="hint">No attachment files. Use Open folder, drop files in, then Refresh.</div>
+                )}
+              </>
+            )}
+          </div>
+
           {draft.categories?.length > 0 && (
             <div className="kv">
               <h4>Categories</h4>
               <div className="chip-row">
                 {draft.categories.map(t => <span className="chip" key={t}>{t}</span>)}
               </div>
+            </div>
+          )}
+          {(() => {
+            const vals = (draft.private_fields || []).filter(f => String(f.value || '').trim())
+            if (!vals.length) return null
+            return (
+              <div className="kv">
+                <h4>
+                  Private
+                  <button className="btn sm" style={{ marginLeft: 8, padding: '1px 8px', fontSize: 11 }} onClick={() => setShowPrivate(v => !v)}>
+                    {showPrivate ? 'Hide' : 'Show'}
+                  </button>
+                </h4>
+                {showPrivate && vals.map(f => (
+                  <div className="line" key={f.key}><span className="tagtype">{privateFieldLabel(f.key)}</span><span>{f.value}</span></div>
+                ))}
+              </div>
+            )
+          })()}
+          {!editing && vcardQr && (
+            <div className="qr-block">
+              <div className="uid-label">QR</div>
+              <div className="qr-code">
+                <QRCode value={vcardQr} size={132} level="M" bgColor="#FFFFFF" fgColor="#111827" />
+              </div>
+              <div className="hint">{vcardQr.length > 1800 ? 'vCard QR · photo excluded · large, may be hard to scan' : 'vCard QR · photo excluded'}</div>
             </div>
           )}
         </div>

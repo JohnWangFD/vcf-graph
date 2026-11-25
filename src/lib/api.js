@@ -17,6 +17,22 @@ export async function fetchLayout() {
   return r.json()
 }
 
+export async function fetchFolders() {
+  const r = await fetch(`${BASE}/api/folders`)
+  if (!r.ok) throw new Error('HTTP ' + r.status)
+  return r.json()
+}
+
+export async function setRoot(path) {
+  const r = await fetch(`${BASE}/api/root`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path })
+  })
+  if (!r.ok) throw new Error('HTTP ' + r.status)
+  return r.json()
+}
+
 export async function recomputeLayout() {
   const r = await fetch(`${BASE}/api/layout?recompute=1`)
   if (!r.ok) throw new Error('HTTP ' + r.status)
@@ -33,6 +49,38 @@ export async function fetchContact(uid) {
   const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(uid)}`)
   if (!r.ok) throw new Error('HTTP ' + r.status)
   return r.json()
+}
+
+export async function fetchAttachments(id) {
+  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/attachments`)
+  if (!r.ok) throw new Error('HTTP ' + r.status)
+  return r.json()
+}
+
+export async function fetchNote(id) {
+  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/note`)
+  if (!r.ok) throw new Error('HTTP ' + r.status)
+  return r.json()
+}
+
+export async function saveNote(id, content) {
+  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/note`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content })
+  })
+  if (!r.ok) throw new Error('HTTP ' + r.status)
+  return r.json()
+}
+
+export async function openAttachmentFolder(id) {
+  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/attachments/open-folder`, { method: 'POST' })
+  if (!r.ok) throw new Error(await r.text().catch(() => 'HTTP ' + r.status))
+  return r.json()
+}
+
+export function attachmentUrl(id, name) {
+  return `${BASE}/api/contacts/${encodeURIComponent(id)}/attachments/${encodeURIComponent(name)}`
 }
 
 export async function saveContact(contact) {
