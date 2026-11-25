@@ -3,15 +3,16 @@ import CategoryPicker from './CategoryPicker.jsx'
 
 export default function Sidebar ({
   stats, categories, filters,
-  onToggleCategory, onDisableAllCategories, onEnableAllCategories, onCollapseChange, onHidePersonWhenAllCategoriesHiddenChange,
+  onToggleCategory, onDisableAllCategories, onEnableAllCategories, onCollapseChange, onRequireAllCategoriesVisibleChange,
   search, onSearchChange,
-  onRelayout, onFit, onReload, onCreateContact, hasData, error, loading
+  onRelayout, onFit, onReload, onCreateContact, folders, onSelectFolder, hasData, error, loading
 }) {
   const inputRef = useRef(null)
   const [newOpen, setNewOpen] = useState(false)
   const [newName, setNewName] = useState('')
   const [newCats, setNewCats] = useState([])
   const [creating, setCreating] = useState(false)
+  const [folderFilter, setFolderFilter] = useState('')
 
   const resetNew = () => {
     setNewOpen(false)
@@ -49,26 +50,45 @@ export default function Sidebar ({
         </div>
       </div>
 
-      <div className="stats">
-        {stats.contacts} contacts · {stats.categories} categories
-      </div>
-
       <section>
-        <h2>Search</h2>
-        <input
-          className="search"
-          placeholder="Find a person, nickname, email, title or category…"
-          value={search}
-          onChange={e => onSearchChange(e.target.value)}
-        />
-      </section>
-
-      <section>
-        <h2>Data</h2>
-        <div className="btn-row">
-          <button className="btn primary" onClick={() => setNewOpen(v => !v)} disabled={creating}>+ New</button>
-          <button className="btn" onClick={onReload} disabled={loading}>{loading ? 'Loading…' : 'Reload'}</button>
+        <div className="section-head">
+          <h2>Folder</h2>
+          <div className="btn-row">
+            <button className="btn sm" onClick={onReload} disabled={loading}>{loading ? 'Loading…' : 'Reload'}</button>
+            <button className="btn sm primary" onClick={() => setNewOpen(v => !v)} disabled={creating}>+ New</button>
+          </div>
         </div>
+        {folders?.entries.length > 20 && (
+          <input
+            className="folder-filter"
+            placeholder="Filter folders…"
+            value={folderFilter}
+            onChange={e => setFolderFilter(e.target.value)}
+          />
+        )}
+        <select
+          className="folder-select"
+          value={folders?.root || ''}
+          disabled={!folders || loading}
+          onChange={e => onSelectFolder(e.target.value)}
+        >
+          {!folders && <option value="">Loading…</option>}
+          {folders && folders.entries
+            .filter(e => e.kind === 'root' || e.path.toLowerCase().includes(folderFilter.toLowerCase()))
+            .map(e => (
+              <option key={e.path} value={e.path}>
+                {e.kind === 'root' ? e.path
+                  : e.kind === 'start' ? `⌂ ${e.label}`
+                  : e.kind === 'parent' ? `↑ ${e.label}`
+                  : `${'\u00a0'.repeat(e.depth * 2)}${e.label}`}
+                {e.contacts != null ? ` — ${e.contacts.toLocaleString()}` : ''}
+              </option>
+            ))}
+        </select>
+        <p className="hint">{folders
+          ? `${folders.root} · ${(folders.entries.find(e => e.kind === 'root')?.contacts ?? 0).toLocaleString()} cards`
+          : 'Reading the vault…'}</p>
+        <p className="hint">{stats.contacts} contacts · {stats.categories} categories</p>
         {newOpen && (
           <form className="new-contact" onSubmit={submitNew}>
             <input
@@ -92,11 +112,26 @@ export default function Sidebar ({
             </div>
           </form>
         )}
-        <p className="hint">Files are read from /home/dc/AI/friends by the Rust backend.</p>
       </section>
 
       <section>
-        <h2>View</h2>
+        <h2>Search</h2>
+        <input
+          className="search"
+          placeholder="Find a person, nickname, email, title or category…"
+          value={search}
+          onChange={e => onSearchChange(e.target.value)}
+        />
+      </section>
+
+      <section>
+        <div className="section-head">
+          <h2>View</h2>
+          <div className="btn-row">
+            <button className="btn sm" onClick={onFit} disabled={!hasData}>Fit view</button>
+            <button className="btn sm" onClick={onRelayout} disabled={!hasData}>Re-layout</button>
+          </div>
+        </div>
         <label className="check">
           <input
             type="checkbox"
@@ -108,22 +143,20 @@ export default function Sidebar ({
         <label className="check">
           <input
             type="checkbox"
-            checked={!!filters.hidePersonWhenAllCategoriesHidden}
-            onChange={e => onHidePersonWhenAllCategoriesHiddenChange(e.target.checked)}
+            checked={!!filters.requireAllCategoriesVisible}
+            onChange={e => onRequireAllCategoriesVisibleChange(e.target.checked)}
           />
-          Hide person only when all categories hidden
+          Show person when all categories show
         </label>
-        <div className="btn-row">
-          <button className="btn" onClick={onRelayout} disabled={!hasData}>Re-layout</button>
-          <button className="btn" onClick={onFit} disabled={!hasData}>Fit view</button>
-        </div>
       </section>
 
       <section>
-        <h2>Categories <span className="soft">({categories.length})</span></h2>
-        <div className="btn-row">
-          <button className="btn" onClick={onDisableAllCategories} disabled={!categories.length || filters.hiddenCategories.length === categories.length}>Disable all</button>
-          <button className="btn" onClick={onEnableAllCategories} disabled={!filters.hiddenCategories.length}>Enable all</button>
+        <div className="section-head nowrap">
+          <h2>Categories <span className="soft">({categories.length})</span></h2>
+          <div className="btn-row">
+            <button className="btn sm" onClick={onDisableAllCategories} disabled={!categories.length || filters.hiddenCategories.length === categories.length}>Disable all</button>
+            <button className="btn sm" onClick={onEnableAllCategories} disabled={!filters.hiddenCategories.length}>Enable all</button>
+          </div>
         </div>
         <div className="chip-row">
           {categories.map(c => (

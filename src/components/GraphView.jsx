@@ -314,8 +314,8 @@ export default function GraphView({
       }
       const tags = attr.tags || []
       const isTagHidden = t => { let cur=t; while(cur && g.nodes.has(cur)){ if(hiddenCats.has(cur)) return true; cur=g.nodes.get(cur).parent } return false }
-      const onlyWhenAllHidden = !!f.hidePersonWhenAllCategoriesHidden
-      const tagHidden = tags.length > 0 && (onlyWhenAllHidden ? tags.every(isTagHidden) : tags.some(isTagHidden))
+      const requireAll = !!f.requireAllCategoriesVisible
+      const tagHidden = tags.length > 0 && (requireAll ? tags.some(isTagHidden) : tags.every(isTagHidden))
       if (tagHidden) return false
       if (collapse && tags.length) return false
       return true

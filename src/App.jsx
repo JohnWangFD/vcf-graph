@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { buildGraph } from './lib/graph.js'
-import { fetchContacts, reloadContacts, saveContact, createUid, createContact, savePhoto, fetchLayout, recomputeLayout } from './lib/api.js'
+import { fetchContacts, reloadContacts, saveContact, createUid, createContact, savePhoto, fetchLayout, recomputeLayout, fetchFolders, setRoot } from './lib/api.js'
 import GraphView from './components/GraphView.jsx'
 import Sidebar from './components/Sidebar.jsx'
 import DetailPanel from './components/DetailPanel.jsx'
 
-const EMPTY_FILTERS = { hiddenCategories: [], collapseCategories: false, hidePersonWhenAllCategoriesHidden: false }
+const EMPTY_FILTERS = { hiddenCategories: [], collapseCategories: false, requireAllCategoriesVisible: false }
 
 export default function App () {
   const [contacts, setContacts] = useState([])
   const [positions, setPositions] = useState(null)
+  const [folders, setFolders] = useState(null)
   const [filters, setFilters] = useState(EMPTY_FILTERS)
   const [search, setSearch] = useState('')
   const [selected, setSelected] = useState(null)
@@ -68,13 +69,14 @@ export default function App () {
   const focusNonce = useRef(0)
   const loadIdRef = useRef(0)
 
-  const load = useCallback(async () => {
+  const load = useCallback(async ({ rescan = true } = {}) => {
     const myId = ++loadIdRef.current
     setLoading(true)
     try {
-      await reloadContacts()
+      if (rescan) await reloadContacts()
       if (myId !== loadIdRef.current) return
       const posPromise = fetchLayout()
+      const foldersPromise = fetchFolders()
       const chunkSize = 2000
       let offset = 0
       let all = []
@@ -91,8 +93,10 @@ export default function App () {
         if (offset > 200000) break // safety guard
       }
       const pos = await posPromise
+      const foldersData = await foldersPromise
       if (myId !== loadIdRef.current) return
       setPositions(pos)
+      setFolders(foldersData)
       setError(null)
     } catch (e) {
       if (myId === loadIdRef.current) setError('Failed to load contacts: ' + e.message)
@@ -128,7 +132,7 @@ export default function App () {
     setFilters(f => ({ ...f, hiddenCategories: [] }))
 
   const setCollapse = v => setFilters(f => ({ ...f, collapseCategories: v }))
-  const setHidePersonWhenAllCategoriesHidden = v => setFilters(f => ({ ...f, hidePersonWhenAllCategoriesHidden: v }))
+  const setRequireAllCategoriesVisible = v => setFilters(f => ({ ...f, requireAllCategoriesVisible: v }))
 
   const focusPerson = contact => {
     if (!contact) return
@@ -207,6 +211,20 @@ export default function App () {
     }
   }
 
+  // Switches the scanned folder; POST /api/root already rescanned, so skip the
+  // extra /api/reload and just re-page contacts + layout + folders.
+  const onSelectFolder = async path => {
+    if (!folders || path === folders.root) return
+    setLoading(true)
+    try {
+      await setRoot(path)
+      await load({ rescan: false })
+    } catch (e) {
+      setError('Folder switch failed: ' + e.message)
+      await load()
+    }
+  }
+
   const onDragOver = e => {
     e.preventDefault()
     if ([...e.dataTransfer.types].includes('Files')) setDragging(true)
@@ -229,13 +247,15 @@ export default function App () {
         onDisableAllCategories={disableAllCategories}
         onEnableAllCategories={enableAllCategories}
         onCollapseChange={setCollapse}
-        onHidePersonWhenAllCategoriesHiddenChange={setHidePersonWhenAllCategoriesHidden}
+        onRequireAllCategoriesVisibleChange={setRequireAllCategoriesVisible}
         search={search}
         onSearchChange={setSearch}
         onRelayout={async () => { try { const pos = await recomputeLayout(); setPositions(pos) } catch(e){} ; actionsRef.current?.relayout() }}
         onFit={() => actionsRef.current?.fit()}
-        onReload={load}
+        onReload={() => load()}
         onCreateContact={onCreateContact}
+        folders={folders}
+        onSelectFolder={onSelectFolder}
         hasData={contacts.length > 0}
         error={error}
         loading={loading}
@@ -262,7 +282,7 @@ export default function App () {
             <div className="empty-card">
               <div className="empty-icon">🗂️</div>
               <h2>No contacts found</h2>
-              <p>Put .vcf files in /home/dc/AI/friends and reload.</p>
+              <p>Put .vcf files in {folders?.root || 'the vault'} and reload.</p>
               <button className="btn primary" onClick={load}>Reload</button>
             </div>
           </div>
