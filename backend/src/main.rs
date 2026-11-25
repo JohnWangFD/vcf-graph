@@ -60,6 +60,10 @@ pub struct Contact {
     #[serde(default)]
     pub n: String,
     pub name: String,
+    #[serde(default)]
+    pub first_name: String,
+    #[serde(default)]
+    pub last_name: String,
     pub org: String,
     pub dept: String,
     pub title: String,
@@ -131,10 +135,19 @@ pub struct GraphData {
     pub edges: Vec<GraphEdge>,
 }
 
+struct ActiveRecording {
+    child: std::process::Child,
+    temp_path: PathBuf,
+    final_path: PathBuf,
+    uid: String,
+    started_at: u64,
+}
+
 struct AppState {
     start: PathBuf,
     root: PathBuf,
     db: HashMap<String, Contact>,
+    recording: Option<ActiveRecording>,
 }
 
 type State = Arc<Mutex<AppState>>;
@@ -165,6 +178,87 @@ fn photo_version(b64: &str) -> String {
 /// Photo endpoint URL for a contact, versioned so a replaced photo reloads.
 fn photo_url_for(uid: &str, b64: Option<&String>) -> Option<String> {
     b64.map(|b| format!("/api/photo/{}?v={}", uid, photo_version(b)))
+}
+
+fn split_n(n: &str) -> (String, String, String, String, String) {
+    let mut parts = n.splitn(5, ';');
+    let family = parts.next().unwrap_or("").trim().to_string();
+    let given = parts.next().unwrap_or("").trim().to_string();
+    let additional = parts.next().unwrap_or("").trim().to_string();
+    let prefix = parts.next().unwrap_or("").trim().to_string();
+    let suffix = parts.next().unwrap_or("").trim().to_string();
+    (family, given, additional, prefix, suffix)
+}
+
+fn compose_n(last: &str, first: &str, additional: &str, prefix: &str, suffix: &str) -> String {
+    format!("{};{};{};{};{}", last.trim(), first.trim(), additional.trim(), prefix.trim(), suffix.trim())
+}
+
+fn compose_fn(first: &str, last: &str) -> String {
+    let f = first.trim();
+    let l = last.trim();
+    match (f.is_empty(), l.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => f.to_string(),
+        (true, false) => l.to_string(),
+        (false, false) => format!("{} {}", f, l),
+    }
+}
+
+fn is_valid_vcard_date(s: &str) -> bool {
+    let s = s.trim();
+    if s.is_empty() { return true; }
+    if s.to_lowercase().starts_with("text=") { return s.len() > 5; }
+    let bytes = s.as_bytes();
+    let is_digit = |b: u8| b.is_ascii_digit();
+    // YYYY-MM-DD
+    if bytes.len() == 10 && is_digit(bytes[0]) && is_digit(bytes[1]) && is_digit(bytes[2]) && is_digit(bytes[3])
+        && bytes[4] == b'-' && is_digit(bytes[5]) && is_digit(bytes[6]) && bytes[7] == b'-' && is_digit(bytes[8]) && is_digit(bytes[9]) {
+        return true;
+    }
+    // YYYYMMDD
+    if bytes.len() == 8 && bytes.iter().all(|b| is_digit(*b)) { return true; }
+    // YYYY-MM-DDTHH:MM[:SS][Z|+HH:MM|+HHMM|-HH:MM|-HHMM]
+    if bytes.len() >= 16 && bytes.len() <= 25
+        && is_digit(bytes[0]) && is_digit(bytes[1]) && is_digit(bytes[2]) && is_digit(bytes[3])
+        && bytes[4] == b'-' && is_digit(bytes[5]) && is_digit(bytes[6]) && bytes[7] == b'-' && is_digit(bytes[8]) && is_digit(bytes[9])
+        && (bytes[10] == b'T' || bytes[10] == b't')
+        && is_digit(bytes[11]) && is_digit(bytes[12]) && bytes[13] == b':' && is_digit(bytes[14]) && is_digit(bytes[15]) {
+        return true;
+    }
+    // --MM-DD or --MMDD (vCard 4.0)
+    if s.starts_with("--") {
+        let rest = &s[2..];
+        let rb = rest.as_bytes();
+        if rb.len() == 5 && is_digit(rb[0]) && is_digit(rb[1]) && rb[2] == b'-' && is_digit(rb[3]) && is_digit(rb[4]) { return true; }
+        if rb.len() == 4 && rb.iter().all(|b| is_digit(*b)) { return true; }
+    }
+    // ---DD
+    if s.starts_with("---") {
+        let rest = &s[3..];
+        return rest.len() == 2 && rest.as_bytes().iter().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+/// Returns (first, last) from N, falling back to FN.
+fn name_parts_from_n_and_fn(n: &str, fn_name: &str) -> (String, String) {
+    let (family, given, _add, _pre, _suf) = split_n(n);
+    if !family.is_empty() || !given.is_empty() {
+        return (given, family);
+    }
+    let fn_name = fn_name.trim();
+    if fn_name.is_empty() {
+        return (String::new(), String::new());
+    }
+    if let Some(idx) = fn_name.rfind(char::is_whitespace) {
+        let first = fn_name[..idx].trim().to_string();
+        let last = fn_name[idx..].trim().to_string();
+        if !first.is_empty() && !last.is_empty() {
+            return (first, last);
+        }
+    }
+    (String::new(), fn_name.to_string())
 }
 
 fn parse_vcard(path: &PathBuf) -> Option<Contact> {
@@ -297,6 +391,7 @@ fn parse_vcard(path: &PathBuf) -> Option<Contact> {
     categories.retain(|c| seen.insert(c.clone()));
 
     let photo_url = photo_url_for(&uid, photo_b64.as_ref());
+    let (first_name, last_name) = name_parts_from_n_and_fn(&n, &fn_name);
 
     Some(Contact {
         id: uid.clone(),
@@ -305,6 +400,8 @@ fn parse_vcard(path: &PathBuf) -> Option<Contact> {
         file_path: path.to_string_lossy().to_string(),
         n,
         name: fn_name,
+        first_name,
+        last_name,
         org,
         dept,
         title,
@@ -605,6 +702,8 @@ fn new_contact_from (uid: String, file_path: PathBuf, p: &NewContact) -> Option<
         file_path: file_path.to_string_lossy().to_string(),
         n: String::new(),
         name,
+        first_name: String::new(),
+        last_name: String::new(),
         org: p.org.trim().to_string(),
         dept: p.dept.trim().to_string(),
         title: p.title.trim().to_string(),
@@ -628,16 +727,29 @@ fn new_contact_from (uid: String, file_path: PathBuf, p: &NewContact) -> Option<
 }
 
 fn serialize_vcard(c: &Contact) -> String {
+    let (_family, _given, additional, prefix, suffix) = split_n(&c.n);
+    let (first, last) = if !c.first_name.trim().is_empty() || !c.last_name.trim().is_empty() {
+        (c.first_name.trim().to_string(), c.last_name.trim().to_string())
+    } else {
+        name_parts_from_n_and_fn(&c.n, &c.name)
+    };
+    let fn_name = {
+        let f = compose_fn(&first, &last);
+        if !f.is_empty() { f } else { c.name.trim().to_string() }
+    };
+    let n_value = compose_n(&last, &first, &additional, &prefix, &suffix);
+    let has_n = !last.is_empty() || !first.is_empty() || !additional.is_empty() || !prefix.is_empty() || !suffix.is_empty();
+
     let mut out = String::new();
     out.push_str("BEGIN:VCARD\n");
     out.push_str("VERSION:4.0\n");
     out.push_str(&format!("UID:{}\n", c.uid));
-    out.push_str(&format!("FN:{}\n", c.name));
+    out.push_str(&format!("FN:{}\n", fn_name));
     if !c.nickname.is_empty() { out.push_str(&format!("NICKNAME:{}\n", c.nickname)); }
     if !c.categories.is_empty() {
         out.push_str(&format!("CATEGORIES:{}\n", c.categories.join(",")));
     }
-    if !c.n.is_empty() { out.push_str(&format!("N:{}\n", c.n)); }
+    if has_n { out.push_str(&format!("N:{}\n", n_value)); }
     if !c.org.is_empty() || !c.dept.is_empty() {
         if c.dept.is_empty() {
             out.push_str(&format!("ORG:{}\n", c.org));
@@ -858,15 +970,23 @@ fn attachment_list_for(vault_root: &Path, uid: &str) -> serde_json::Value {
     let dir = person_attachments_dir(vault_root, uid);
     let note_path = dir.join("note.md");
     let note = if note_path.is_file() {
+        let content = std::fs::read_to_string(&note_path).unwrap_or_default();
+        let collapsed: String = content.split_whitespace().collect::<Vec<_>>().join(" ");
+        let preview = {
+            let mut it = collapsed.chars();
+            let s: String = it.by_ref().take(200).collect();
+            if it.next().is_some() { format!("{}…", s) } else { s }
+        };
         let meta = std::fs::metadata(&note_path).ok();
         serde_json::json!({
             "exists": true,
             "name": "note.md",
             "size": meta.as_ref().map(|m| m.len()).unwrap_or(0),
             "mtime": meta.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0),
+            "preview": preview,
         })
     } else {
-        serde_json::json!({ "exists": false, "name": "note.md", "size": 0, "mtime": 0 })
+        serde_json::json!({ "exists": false, "name": "note.md", "size": 0, "mtime": 0, "preview": "" })
     };
 
     let mut files: Vec<serde_json::Value> = Vec::new();
@@ -1756,6 +1876,7 @@ async fn main() {
         start: start.clone(),
         root: start.clone(),
         db: load_all(&start),
+        recording: None,
     }));
     let state_clone = state.clone();
 
@@ -1776,6 +1897,211 @@ async fn main() {
     if let Err(e) = server.await {
         eprintln!("server error: {}", e);
     }
+}
+
+fn pactl_json(args: &[&str]) -> Option<serde_json::Value> {
+    let out = std::process::Command::new("pactl").args(args).output().ok()?;
+    if !out.status.success() { return None; }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+fn json_str(v: &serde_json::Value, key: &str) -> String {
+    v.get(key).and_then(|x| x.as_str()).unwrap_or("").to_string()
+}
+
+fn is_bluez_hfp(v: &serde_json::Value) -> bool {
+    let name = json_str(v, "name").to_lowercase();
+    let props = v.get("properties").cloned().unwrap_or(serde_json::Value::Null);
+    let profile = json_str(&props, "bluetooth.profile").to_lowercase();
+    let api = json_str(&props, "device.api").to_lowercase();
+    let bus = json_str(&props, "device.bus").to_lowercase();
+    let bluez = name.contains("bluez") || api.contains("bluez") || bus == "bluetooth";
+    let hfp = profile.contains("headset") || profile.contains("handsfree") || profile.contains("hsp") || profile.contains("hfp")
+        || name.contains("headset") || name.contains("handsfree");
+    bluez && hfp
+}
+
+fn is_bluez_audio(v: &serde_json::Value) -> bool {
+    let name = json_str(v, "name").to_lowercase();
+    let props = v.get("properties").cloned().unwrap_or(serde_json::Value::Null);
+    let api = json_str(&props, "device.api").to_lowercase();
+    let bus = json_str(&props, "device.bus").to_lowercase();
+    name.contains("bluez") || api.contains("bluez") || bus == "bluetooth"
+}
+
+fn has_connected_bluez_call_card() -> bool {
+    let Some(cards) = pactl_json(&["-f", "json", "list", "cards"]) else { return false };
+    let Some(arr) = cards.as_array() else { return false };
+    arr.iter().any(|c| {
+        let props = c.get("properties").cloned().unwrap_or(serde_json::Value::Null);
+        let api = json_str(&props, "device.api").to_lowercase();
+        let bus = json_str(&props, "device.bus").to_lowercase();
+        let conn = json_str(&props, "api.bluez5.connection").to_lowercase();
+        let name = json_str(c, "name").to_lowercase();
+        let bluez = api.contains("bluez") || bus == "bluetooth" || name.contains("bluez");
+        let connected = conn.is_empty() || conn == "connected";
+        let profile = json_str(c, "active_profile").to_lowercase();
+        let ag = profile.contains("audio-gateway") || profile.contains("headset-head-unit")
+            || profile.contains("handsfree") || profile.contains("hsp") || profile.contains("hfp");
+        bluez && connected && ag
+    })
+}
+
+fn pactl_default(name: &str) -> Option<String> {
+    let out = std::process::Command::new("pactl").args([name]).output().ok()?;
+    if !out.status.success() { return None; }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+fn default_record_device() -> Option<(String, String)> {
+    let sink = pactl_default("get-default-sink")?;
+    let monitor = format!("{}.monitor", sink);
+    let sources = pactl_json(&["-f", "json", "list", "sources"]);
+    let source_name = pactl_default("get-default-source")
+        .filter(|s| !s.contains(".monitor"))
+        .or_else(|| {
+            sources.as_ref()
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.iter().find(|s| {
+                    let n = json_str(s, "name");
+                    !n.is_empty() && !n.contains(".monitor")
+                }))
+                .map(|s| json_str(s, "name"))
+        })?;
+    let monitor_name = sources.as_ref()
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.iter().find(|s| json_str(s, "name") == monitor))
+        .map(|s| json_str(s, "name"))
+        .unwrap_or(monitor);
+    Some((monitor_name, source_name))
+}
+
+fn find_bluez_record_device() -> Option<(String, String)> {
+    let sources = pactl_json(&["-f", "json", "list", "sources"])?;
+    let sinks = pactl_json(&["-f", "json", "list", "sinks"])?;
+    let source_arr = sources.as_array()?;
+    let sink_arr = sinks.as_array()?;
+
+    let pick_source = source_arr.iter().find(|s| is_bluez_hfp(s))
+        .or_else(|| source_arr.iter().find(|s| is_bluez_audio(s) && !json_str(s, "name").contains(".monitor")));
+    let pick_sink = sink_arr.iter().find(|s| is_bluez_hfp(s))
+        .or_else(|| sink_arr.iter().find(|s| is_bluez_audio(s)));
+
+    if let (Some(src), Some(sink)) = (pick_source, pick_sink) {
+        let source_name = json_str(src, "name");
+        let sink_name = json_str(sink, "name");
+        if !source_name.is_empty() && !sink_name.is_empty() {
+            let monitor = format!("{}.monitor", sink_name);
+            let monitor_name = source_arr.iter()
+                .find(|s| json_str(s, "name") == monitor)
+                .map(|s| json_str(s, "name"))
+                .unwrap_or(monitor);
+            return Some((monitor_name, source_name));
+        }
+    }
+
+    // Audio-gateway/car-kit mode: computer acts as headset; bluez nodes may not exist.
+    if has_connected_bluez_call_card() {
+        return default_record_device();
+    }
+    None
+}
+
+fn start_call_recording(state: &State, uid: &str) -> serde_json::Value {
+    let (monitor, mic) = match find_bluez_record_device() {
+        Some(v) => v,
+        None => return serde_json::json!({ "status": "skipped_no_bluetooth", "message": "No connected BlueZ HFP/HSP device; not recording" }),
+    };
+
+    let root = { state.lock().unwrap().root.clone() };
+    let dir = person_attachments_dir(&root, uid);
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return serde_json::json!({ "status": "failed", "message": format!("attachment dir failed: {}", e) });
+    }
+
+    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    // human-readable UTC-ish timestamp without extra deps
+    let filename = format!("call-{}.m4a", ts);
+    let final_path = dir.join(&filename);
+    let temp_path = std::env::temp_dir().join(format!("kingraph-rec-{}-{}.m4a", uid, ts));
+
+    // Stop any existing recording first.
+    let _ = stop_call_recording(state);
+
+    let child = match std::process::Command::new("ffmpeg")
+        .args([
+            "-nostdin", "-y", "-loglevel", "error",
+            "-f", "pulse", "-i", &monitor,
+            "-f", "pulse", "-i", &mic,
+            "-map", "0:a", "-map", "1:a",
+            "-c:a", "aac", "-b:a", "128k",
+        ])
+        .arg(&temp_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn() {
+        Ok(c) => c,
+        Err(e) => return serde_json::json!({ "status": "failed", "message": format!("ffmpeg start failed: {}", e) }),
+    };
+
+    let mut st = state.lock().unwrap();
+    st.recording = Some(ActiveRecording {
+        child,
+        temp_path: temp_path.clone(),
+        final_path: final_path.clone(),
+        uid: uid.to_string(),
+        started_at: ts,
+    });
+    serde_json::json!({
+        "status": "started",
+        "file": filename,
+        "monitor": monitor,
+        "mic": mic,
+    })
+}
+
+fn stop_call_recording(state: &State) -> serde_json::Value {
+    let rec = { state.lock().unwrap().recording.take() };
+    let Some(mut rec) = rec else {
+        return serde_json::json!({ "status": "none" });
+    };
+
+    let pid = rec.child.id();
+    let _ = std::process::Command::new("kill").args(["-INT", &pid.to_string()]).status();
+
+    // Wait up to ~5s for clean finalization.
+    let mut exited = false;
+    for _ in 0..50 {
+        match rec.child.try_wait() {
+            Ok(Some(_)) => { exited = true; break; }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(_) => break,
+        }
+    }
+    if !exited {
+        let _ = rec.child.kill();
+        let _ = rec.child.wait();
+    } else {
+        let _ = rec.child.wait();
+    }
+
+    if !rec.temp_path.is_file() {
+        return serde_json::json!({ "status": "failed", "message": "recording file not created", "uid": rec.uid });
+    }
+    if let Some(parent) = rec.final_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(e) = std::fs::rename(&rec.temp_path, &rec.final_path) {
+        // fallback copy
+        if let Err(e2) = std::fs::copy(&rec.temp_path, &rec.final_path) {
+            return serde_json::json!({ "status": "failed", "message": format!("move failed: {}; copy failed: {}", e, e2), "uid": rec.uid });
+        }
+        let _ = std::fs::remove_file(&rec.temp_path);
+    }
+    let name = rec.final_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    serde_json::json!({ "status": "saved", "file": name, "uid": rec.uid })
 }
 
 async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hyper::Error> {
@@ -1804,6 +2130,130 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
     if method == Method::GET && path == "/api/folders" {
         let st = state.lock().unwrap();
         return Ok(json_response(StatusCode::OK, &folder_listing(&st.start, &st.root)));
+    }
+
+    // POST /api/adb/call  { "phone": "...", "contactId": "..." }
+    if method == Method::POST && path == "/api/adb/call" {
+        let body_bytes = hyper::body::to_bytes(req.into_body()).await.unwrap_or_default();
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        #[derive(Deserialize)]
+        struct CallRequest {
+            phone: String,
+            #[serde(default, rename = "contactId")]
+            contact_id: String,
+            #[serde(default)]
+            uid: String,
+        }
+        let payload: CallRequest = match serde_json::from_str(&body_str) {
+            Ok(v) => v,
+            Err(_) => return Ok(text_response(StatusCode::BAD_REQUEST, "bad json")),
+        };
+        let raw = payload.phone.trim();
+        let mut phone = String::with_capacity(raw.len());
+        for (i, ch) in raw.chars().enumerate() {
+            if ch == '+' && i == 0 {
+                phone.push(ch);
+            } else if ch.is_ascii_digit() {
+                phone.push(ch);
+            }
+        }
+        if phone.is_empty() || phone == "+" || !phone.chars().skip(if phone.starts_with('+') { 1 } else { 0 }).all(|c| c.is_ascii_digit()) {
+            return Ok(text_response(StatusCode::BAD_REQUEST, "invalid phone number"));
+        }
+        let tel = format!("tel:{}", phone);
+        let output = std::process::Command::new("adb")
+            .args(["shell", "am", "start", "-a", "android.intent.action.CALL", "-d", &tel])
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                let contact_id = if !payload.contact_id.trim().is_empty() { payload.contact_id.trim().to_string() } else { payload.uid.trim().to_string() };
+                let recording = if !contact_id.is_empty() {
+                    start_call_recording(&state, &contact_id)
+                } else {
+                    serde_json::json!({ "status": "skipped_no_contact" })
+                };
+                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": true, "phone": phone, "recording": recording })));
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let msg = if !stderr.is_empty() { stderr } else { stdout };
+                return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("adb call failed: {}", msg)));
+            }
+            Err(e) => {
+                return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("adb failed: {}", e)));
+            }
+        }
+    }
+
+    // POST /api/adb/end-call
+    if method == Method::POST && path == "/api/adb/end-call" {
+        let recording = stop_call_recording(&state);
+        let output = std::process::Command::new("adb")
+            .args(["shell", "input", "keyevent", "KEYCODE_ENDCALL"])
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": true, "recording": recording })));
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let msg = if !stderr.is_empty() { stderr } else { stdout };
+                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": false, "error": format!("adb end-call failed: {}", msg), "recording": recording })));
+            }
+            Err(e) => {
+                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": false, "error": format!("adb failed: {}", e), "recording": recording })));
+            }
+        }
+    }
+
+    // POST /api/adb/sms  { "phone": "+8613...", "message": "..." }
+    if method == Method::POST && path == "/api/adb/sms" {
+        let body_bytes = hyper::body::to_bytes(req.into_body()).await.unwrap_or_default();
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        #[derive(Deserialize)]
+        struct SmsRequest { phone: String, message: String }
+        let payload: SmsRequest = match serde_json::from_str(&body_str) {
+            Ok(v) => v,
+            Err(_) => return Ok(text_response(StatusCode::BAD_REQUEST, "bad json")),
+        };
+        let raw = payload.phone.trim();
+        let mut phone = String::with_capacity(raw.len());
+        for (i, ch) in raw.chars().enumerate() {
+            if ch == '+' && i == 0 { phone.push(ch); }
+            else if ch.is_ascii_digit() { phone.push(ch); }
+        }
+        if phone.is_empty() || phone == "+" || !phone.chars().skip(if phone.starts_with('+') { 1 } else { 0 }).all(|c| c.is_ascii_digit()) {
+            return Ok(text_response(StatusCode::BAD_REQUEST, "invalid phone number"));
+        }
+        let message = payload.message.trim().to_string();
+        if message.is_empty() {
+            return Ok(text_response(StatusCode::BAD_REQUEST, "message required"));
+        }
+        // Escape single quotes for the device shell single-quoted string: ' -> '\''
+        let escaped_msg = message.replace('\'', "'\\''");
+        let shell_cmd = format!(
+            "am start -a android.intent.action.SENDTO -d sms:{} --es sms_body '{}'",
+            phone, escaped_msg
+        );
+        let output = std::process::Command::new("adb")
+            .args(["shell", &shell_cmd])
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": true, "phone": phone })));
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let msg = if !stderr.is_empty() { stderr } else { stdout };
+                return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("adb sms failed: {}", msg)));
+            }
+            Err(e) => {
+                return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("adb failed: {}", e)));
+            }
+        }
     }
 
     // POST /api/root  { "path": "/abs/folder" }
@@ -2282,9 +2732,71 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
             Ok(c) => c,
             Err(_) => return Ok(text_response(StatusCode::BAD_REQUEST, "bad json")),
         };
-        // ensure uid matches
+        if !is_valid_vcard_date(&updated.bday) {
+            return Ok(text_response(StatusCode::BAD_REQUEST, "invalid bday format"));
+        }
+        if !is_valid_vcard_date(&updated.anniversary) {
+            return Ok(text_response(StatusCode::BAD_REQUEST, "invalid anniversary format"));
+        }
         let mut updated = updated;
+        let requested_uid = updated.uid.trim().to_string();
+        let uid_changed = !requested_uid.is_empty() && requested_uid != uid;
+
+        if uid_changed {
+            // Validate new UID is a safe single path component.
+            let root = state.lock().unwrap().root.clone();
+            if let Err(e) = safe_attachment_name(&requested_uid) {
+                return Ok(text_response(StatusCode::BAD_REQUEST, &format!("invalid uid: {}", e)));
+            }
+
+            let mut st = state.lock().unwrap();
+            if st.db.contains_key(&requested_uid) {
+                return Ok(text_response(StatusCode::CONFLICT, "uid already exists"));
+            }
+            let existing = match st.db.get(&uid) {
+                Some(c) => c.clone(),
+                None => return Ok(not_found()),
+            };
+            let old_path = PathBuf::from(&existing.file_path);
+            let new_path = old_path
+                .parent()
+                .unwrap_or(root.as_path())
+                .join(format!("{}.vcf", requested_uid));
+            if new_path.exists() {
+                return Ok(text_response(StatusCode::CONFLICT, "vcf file already exists for new uid"));
+            }
+            let new_att = person_attachments_dir(&root, &requested_uid);
+            if new_att.exists() {
+                return Ok(text_response(StatusCode::CONFLICT, "attachment folder already exists for new uid"));
+            }
+
+            updated.uid = requested_uid.clone();
+            updated.id = requested_uid.clone();
+            updated.has_uid = true;
+            updated.file_path = new_path.to_string_lossy().to_string();
+            let content = serialize_vcard(&updated);
+            if let Err(e) = fs::write(&new_path, content) {
+                return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("write error: {}", e)));
+            }
+            if let Err(e) = move_attachments_dir(&root, &uid, &requested_uid) {
+                let _ = fs::remove_file(&new_path);
+                return Ok(text_response(StatusCode::CONFLICT, &format!("attachment move failed: {}", e)));
+            }
+            if old_path != new_path {
+                if let Err(e) = fs::remove_file(&old_path) {
+                    let _ = fs::remove_file(&new_path);
+                    let _ = move_attachments_dir(&root, &requested_uid, &uid);
+                    return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("old vcf remove failed: {}", e)));
+                }
+            }
+            st.db.remove(&uid);
+            st.db.insert(requested_uid, updated.clone());
+            return Ok(json_response(StatusCode::OK, &updated));
+        }
+
+        // ensure uid matches
         updated.uid = uid.clone();
+        updated.id = uid.clone();
         // write file
         {
             let mut st = state.lock().unwrap();
@@ -2784,5 +3296,107 @@ mod attachment_tests {
         let root = tmp("noop");
         let moved = move_attachments_dir(&root, "old", "new").unwrap();
         assert!(!moved);
+    }
+}
+
+
+#[cfg(test)]
+mod name_date_tests {
+    use super::*;
+
+    #[test]
+    fn split_and_compose_name_parts() {
+        let (f, l) = name_parts_from_n_and_fn("Doe;John;M.;Dr.;Jr.", "John Doe");
+        assert_eq!(f, "John");
+        assert_eq!(l, "Doe");
+        let n = compose_n(&l, &f, "M.", "Dr.", "Jr.");
+        assert_eq!(n, "Doe;John;M.;Dr.;Jr.");
+        assert_eq!(compose_fn(&f, &l), "John Doe");
+    }
+
+    #[test]
+    fn fn_fallback_split() {
+        let (f, l) = name_parts_from_n_and_fn("", "Mary Jane Doe");
+        assert_eq!(f, "Mary Jane");
+        assert_eq!(l, "Doe");
+        let (f2, l2) = name_parts_from_n_and_fn("", "Single");
+        assert_eq!(f2, "");
+        assert_eq!(l2, "Single");
+    }
+
+    #[test]
+    fn valid_vcard_dates() {
+        for v in ["", "2024-05-20", "2024-05-20T10:30:00", "--05-20", "--0520", "text=circa 2000"] {
+            assert!(is_valid_vcard_date(v), "should accept {v}");
+        }
+        for v in ["20-05-2024", "yesterday", "2024/05/20", "text="] {
+            assert!(!is_valid_vcard_date(v), "should reject {v}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod uid_change_tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn tmp(name: &str) -> PathBuf {
+        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let p = std::env::temp_dir().join(format!("kg-uid-{name}-{n}"));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(p.join("attachments")).unwrap();
+        p
+    }
+
+    #[test]
+    fn uuid_is_safe_attachment_name() {
+        assert!(safe_attachment_name("550e8400-e29b-41d4-a716-446655440000").is_ok());
+        assert!(safe_attachment_name("../bad").is_err());
+        assert!(safe_attachment_name("").is_err());
+    }
+
+    #[test]
+    fn same_dir_rename_and_attachment_move() {
+        let root = tmp("rename");
+        let dir = root.join("sub");
+        fs::create_dir_all(&dir).unwrap();
+        let old_uid = "old-uid";
+        let new_uid = "new-uid";
+        let old_vcf = dir.join(format!("{old_uid}.vcf"));
+        let new_vcf = dir.join(format!("{new_uid}.vcf"));
+        fs::write(&old_vcf, "BEGIN:VCARD\nUID:old-uid\nEND:VCARD\n").unwrap();
+        let old_att = person_attachments_dir(&root, old_uid);
+        fs::create_dir_all(&old_att).unwrap();
+        fs::write(old_att.join("note.md"), "hi").unwrap();
+
+        assert!(!new_vcf.exists());
+        assert!(!person_attachments_dir(&root, new_uid).exists());
+
+        fs::write(&new_vcf, "BEGIN:VCARD\nUID:new-uid\nEND:VCARD\n").unwrap();
+        move_attachments_dir(&root, old_uid, new_uid).unwrap();
+        fs::remove_file(&old_vcf).unwrap();
+
+        assert!(!old_vcf.exists());
+        assert!(new_vcf.exists());
+        assert!(!old_att.exists());
+        assert_eq!(fs::read_to_string(person_attachments_dir(&root, new_uid).join("note.md")).unwrap(), "hi");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collision_detected_by_exists() {
+        let root = tmp("collision");
+        let dir = root.join("sub");
+        fs::create_dir_all(&dir).unwrap();
+        let new_uid = "new-uid";
+        let new_vcf = dir.join(format!("{new_uid}.vcf"));
+        fs::write(&new_vcf, "x").unwrap();
+        assert!(new_vcf.exists());
+        let new_att = person_attachments_dir(&root, new_uid);
+        fs::create_dir_all(&new_att).unwrap();
+        assert!(new_att.exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

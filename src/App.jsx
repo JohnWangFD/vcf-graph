@@ -145,16 +145,34 @@ export default function App () {
 
   const onNodeSelect = data => setSelected(data ? { ...data } : null)
 
-  const onSaveContact = useCallback(async (updated) => {
+  const onSaveContact = useCallback(async (updated, originalId) => {
     setSaving(true)
+    const oldId = originalId || updated?.uid || updated?.id
     try {
-      const saved = await saveContact(updated)
-      setContacts(prev => prev.map(c => (c.uid === saved.uid || c.id === saved.id) ? saved : c))
-      // keep selection
-      setSelected(s => s ? { ...s } : s)
+      const saved = await saveContact(updated, oldId)
+      const newId = saved?.uid || saved?.id
+      if (newId && oldId && newId !== oldId) {
+        setContacts(prev => prev.map(c => (c.uid === oldId || c.id === oldId) ? saved : c))
+        setPositions(prev => {
+          if (!prev || prev[oldId] === undefined) return prev
+          const next = { ...prev }
+          next[newId] = prev[oldId]
+          delete next[oldId]
+          return next
+        })
+        setSelected(s => {
+          if (!s || (s.personId !== oldId && s.id !== 'p:' + oldId)) return s
+          return { ...s, personId: newId, id: 'p:' + newId }
+        })
+      } else {
+        setContacts(prev => prev.map(c => (c.uid === saved.uid || c.id === saved.id) ? saved : c))
+        setSelected(s => s ? { ...s } : s)
+      }
       setError(null)
+      return saved
     } catch (e) {
       setError('Save failed: ' + e.message)
+      throw e
     } finally {
       setSaving(false)
     }

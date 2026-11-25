@@ -79,17 +79,49 @@ export async function openAttachmentFolder(id) {
   return r.json()
 }
 
+export async function callPhone(phone, contactId = null) {
+  const body = { phone }
+  if (contactId) body.contactId = contactId
+  const r = await fetch(`${BASE}/api/adb/call`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  })
+  if (!r.ok) throw new Error(await r.text().catch(() => 'HTTP ' + r.status))
+  return r.json()
+}
+
+export async function endCall() {
+  const r = await fetch(`${BASE}/api/adb/end-call`, { method: 'POST' })
+  if (!r.ok) throw new Error(await r.text().catch(() => 'HTTP ' + r.status))
+  return r.json()
+}
+
+export async function sendSms(phone, message) {
+  const r = await fetch(`${BASE}/api/adb/sms`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ phone, message })
+  })
+  if (!r.ok) throw new Error(await r.text().catch(() => 'HTTP ' + r.status))
+  return r.json()
+}
+
 export function attachmentUrl(id, name) {
   return `${BASE}/api/contacts/${encodeURIComponent(id)}/attachments/${encodeURIComponent(name)}`
 }
 
-export async function saveContact(contact) {
-  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(contact.uid || contact.id)}`, {
+export async function saveContact(contact, originalId = null) {
+  const key = originalId || contact.uid || contact.id
+  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(key)}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(contact)
   })
-  if (!r.ok) throw new Error('HTTP ' + r.status)
+  if (!r.ok) {
+    const msg = await r.text().catch(() => '')
+    throw new Error(msg || 'HTTP ' + r.status)
+  }
   return r.json()
 }
 

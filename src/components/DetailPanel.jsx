@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import QRCode from 'react-qr-code'
-import { fetchAttachments, fetchContact, fetchNote, openAttachmentFolder, saveNote, attachmentUrl } from '../lib/api.js'
+import { fetchAttachments, fetchContact, fetchNote, openAttachmentFolder, saveNote, attachmentUrl, callPhone, endCall, sendSms } from '../lib/api.js'
 import { fileToSquareJpeg } from '../lib/image.js'
 import { contactToVcardQr } from '../lib/vcard.js'
 import CategoryPicker from './CategoryPicker.jsx'
@@ -88,6 +88,13 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
   const [noteDraft, setNoteDraft] = useState('')
   const [noteSaving, setNoteSaving] = useState(false)
   const [noteError, setNoteError] = useState('')
+  const [callBusy, setCallBusy] = useState('')
+  const [callMsg, setCallMsg] = useState(null)
+  const [endBusy, setEndBusy] = useState('')
+  const [smsOpen, setSmsOpen] = useState({})
+  const [smsDrafts, setSmsDrafts] = useState({})
+  const [smsBusy, setSmsBusy] = useState('')
+  const [smsMsg, setSmsMsg] = useState(null)
   const uidTimer = useRef(null)
   const vcardTimer = useRef(null)
   const photoInputRef = useRef(null)
@@ -147,6 +154,13 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
     setPhotoError('')
     setPhotoBusy(false)
     setShowPrivate(false)
+    setCallBusy('')
+    setCallMsg(null)
+    setEndBusy('')
+    setSmsOpen({})
+    setSmsDrafts({})
+    setSmsBusy('')
+    setSmsMsg(null)
   }, [selected?.personId])
 
   useEffect(() => () => {
@@ -256,6 +270,127 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
     }
   }
 
+  const handleCallPhone = async (key, phone) => {
+    if (!phone || callBusy) return
+    setCallBusy(key)
+    setCallMsg(null)
+    try {
+      const contactId = draft?.uid || draft?.id || selected?.personId
+      const res = await callPhone(phone, contactId)
+      const rec = res?.recording
+      let text = 'Dialing'
+      let ok = true
+      if (rec?.status === 'started') text = 'Dialing · Recording'
+      else if (rec?.status === 'skipped_no_bluetooth') text = 'Dialing · No Bluetooth headset; not recording'
+      else if (rec?.status === 'failed') { text = `Dialing · Rec failed: ${rec.message || 'unknown'}`; ok = false }
+      setCallMsg({ key, ok, text })
+      setTimeout(() => setCallMsg(m => (m?.key === key ? null : m)), 4000)
+    } catch (e) {
+      setCallMsg({ key, ok: false, text: e.message || 'Call failed' })
+    } finally {
+      setCallBusy('')
+    }
+  }
+
+  const handleEndCall = async (key) => {
+    if (endBusy) return
+    setEndBusy(key)
+    setCallMsg(null)
+    try {
+      const res = await endCall()
+      const rec = res?.recording
+      const parts = []
+      if (res?.ok) parts.push('Ended')
+      else parts.push(res?.error || 'End call failed')
+      if (rec?.status === 'saved') parts.push(`Saved ${rec.file}`)
+      else if (rec?.status === 'failed') parts.push(`Rec failed: ${rec.message || 'unknown'}`)
+      setCallMsg({ key, ok: !!res?.ok && rec?.status !== 'failed', text: parts.join(' · ') })
+      if (rec?.status === 'saved' && (draft?.uid || draft?.id)) {
+        loadAttachments(draft.uid || draft.id)
+      }
+      setTimeout(() => setCallMsg(m => (m?.key === key ? null : m)), 5000)
+    } catch (e) {
+      setCallMsg({ key, ok: false, text: e.message || 'End call failed' })
+    } finally {
+      setEndBusy('')
+    }
+  }
+
+  const handleSendSms = async (key, phone) => {
+    const msg = (smsDrafts[key] || '').trim()
+    if (!phone || !msg || smsBusy) return
+    setSmsBusy(key)
+    setSmsMsg(null)
+    try {
+      await sendSms(phone, msg)
+      setSmsMsg({ key, ok: true, text: 'Sent' })
+      setSmsDrafts(d => ({ ...d, [key]: '' }))
+      setSmsOpen(o => ({ ...o, [key]: false }))
+      setTimeout(() => setSmsMsg(m => (m?.key === key && m.ok ? null : m)), 2500)
+    } catch (e) {
+      setSmsMsg({ key, ok: false, text: e.message || 'SMS failed' })
+    } finally {
+      setSmsBusy('')
+    }
+  }
+
+  const savePhotoBlob = async (blob) => {
+    if (!onSavePhoto || !draft?.uid) {
+      setPhotoError('Cannot update photo')
+      return
+    }
+    setPhotoError('')
+    setPhotoBusy(true)
+    try {
+      const photo = await fileToSquareJpeg(blob)
+      const saved = await onSavePhoto(draft.uid || draft.id, photo)
+      setDraft(d => ({ ...d, ...saved, categories: [...(saved.categories || [])], private_fields: normalizePrivateFields(saved.private_fields ?? d?.private_fields) }))
+    } catch (err) {
+      setPhotoError(err.message || 'Photo update failed')
+    } finally {
+      setPhotoBusy(false)
+    }
+  }
+
+  const handlePasteButton = async () => {
+    if (photoBusy) return
+    setPhotoError('')
+    try {
+      if (!navigator.clipboard?.read) {
+        setPhotoError('No image in clipboard. Use your system screenshot shortcut, then press Ctrl+V.')
+        return
+      }
+      const items = await navigator.clipboard.read()
+      for (const item of items) {
+        const type = item.types.find(t => /^image\//i.test(t))
+        if (type) {
+          const blob = await item.getType(type)
+          await savePhotoBlob(blob)
+          return
+        }
+      }
+      setPhotoError('No image in clipboard. Use your system screenshot shortcut, then press Ctrl+V.')
+    } catch (err) {
+      setPhotoError(err.message || 'Paste failed — try Ctrl+V')
+    }
+  }
+
+  useEffect(() => {
+    if (!editing || !draft?.uid) return
+    const onPaste = (e) => {
+      const tag = (e.target?.tagName || '').toLowerCase()
+      if (tag === 'input' || tag === 'textarea' || e.target?.isContentEditable) return
+      const items = Array.from(e.clipboardData?.items || [])
+      const img = items.find(it => /^image\//i.test(it.type || ''))
+      if (!img) return
+      e.preventDefault()
+      const blob = img.getAsFile?.()
+      if (blob) savePhotoBlob(blob)
+    }
+    window.addEventListener('paste', onPaste)
+    return () => window.removeEventListener('paste', onPaste)
+  }, [editing, draft?.uid, onSavePhoto])
+
   if (!selected) return null
 
   if (selected.kind === 'category' || selected.kind === 'subcategory' || selected.kind === 'subsubcategory') {
@@ -296,10 +431,80 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
   const vcardQr = contactToVcardQr(draft)
   const update = (field, value) => setDraft(d => ({ ...d, [field]: value }))
 
-  const handleSave = async () => {
-    if (onSave) await onSave(draft)
-    setEditing(false)
+  const handleGenerateUid = () => {
+    if (draft?.has_uid && draft?.uid) {
+      const ok = window.confirm('Generate a new UID? This will rename the vCard file and move attachments on Save.')
+      if (!ok) return
+    }
+    const newUid = crypto.randomUUID()
+    setDraft(d => ({ ...d, uid: newUid, id: newUid, has_uid: true }))
   }
+
+  const handleSave = async () => {
+    if (!onSave) return
+    try {
+      await onSave(draft, selected.personId)
+      setEditing(false)
+    } catch {
+      // App surfaces the error
+    }
+  }
+
+  const attachmentsBlock = (
+          <div className="kv attachments">
+      <h4>Attachments</h4>
+      {!(draft.has_uid && draft.uid) ? (
+        <div className="hint">Create a UID to enable attachments.</div>
+      ) : (
+        <>
+          <div className="btn-row" style={{ marginBottom: 8 }}>
+            <button className="btn sm" onClick={openNote}>{attachments?.note?.exists ? 'Edit note' : 'Add note'}</button>
+            <button className="btn sm" onClick={openFolderHandler}>Open folder</button>
+            <button className="btn sm" onClick={() => loadAttachments(draft.uid)} disabled={attLoading}>{attLoading ? '…' : 'Refresh'}</button>
+          </div>
+          {attachments?.note?.exists && (
+            <div className="note-preview" title="note.md preview">{attachments.note.preview || '(empty note)'}</div>
+          )}
+          {attError && <div className="photo-error">{attError}</div>}
+          {noteError && <div className="photo-error">{noteError}</div>}
+          {noteOpen && (
+            <div className="note-editor">
+              <textarea
+                className="edit-input"
+                rows={8}
+                value={noteDraft}
+                onChange={e => setNoteDraft(e.target.value)}
+                placeholder="Write markdown note…"
+              />
+              <div className="btn-row" style={{ marginTop: 8 }}>
+                <button className="btn sm primary" onClick={saveNoteHandler} disabled={noteSaving}>{noteSaving ? 'Saving…' : 'Save note'}</button>
+                <button className="btn sm" onClick={() => { setNoteOpen(false); setNoteError('') }}>Cancel</button>
+              </div>
+            </div>
+          )}
+          {attachments?.files?.length > 0 ? (
+            <div className="att-list">
+              {attachments.files.map(f => (
+                <a
+                  key={f.name}
+                  className="att-file"
+                  href={attachmentUrl(draft.uid, f.name)}
+                  target="_blank"
+                  rel="noreferrer"
+                  title={f.name}
+                >
+                  <span className="att-name">{f.name}</span>
+                  <span className="att-meta">{Math.ceil((f.size || 0) / 1024)} KB</span>
+                </a>
+              ))}
+            </div>
+          ) : (
+            !attLoading && <div className="hint">No attachment files. Use Open folder, drop files in, then Refresh.</div>
+          )}
+        </>
+      )}
+    </div>
+  )
 
   return (
     <aside className="detail">
@@ -313,16 +518,28 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
           <Avatar contact={draft} size={48} />
           {editing && (
             <>
-              <button
-                type="button"
-                className="avatar-edit"
-                onClick={() => photoInputRef.current?.click()}
-                disabled={photoBusy}
-                title="Change photo — converted to a 400×400 JPEG"
-                aria-label="Change photo"
-              >
-                {photoBusy ? '…' : '📷'}
-              </button>
+              <div className="avatar-actions">
+                <button
+                  type="button"
+                  className="avatar-action"
+                  onClick={() => photoInputRef.current?.click()}
+                  disabled={photoBusy}
+                  title="Choose photo"
+                  aria-label="Choose photo"
+                >
+                  {photoBusy ? '…' : '📷'}
+                </button>
+                <button
+                  type="button"
+                  className="avatar-action"
+                  onClick={handlePasteButton}
+                  disabled={photoBusy}
+                  title="Paste image from clipboard (or press Ctrl+V)"
+                  aria-label="Paste image"
+                >
+                  📋
+                </button>
+              </div>
               <input
                 ref={photoInputRef}
                 type="file"
@@ -334,11 +551,8 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
           )}
         </div>
         <div style={{ flex: 1 }}>
-          {editing ? (
-            <input className="edit-input" value={draft.name} onChange={e => update('name', e.target.value)} placeholder="Name" />
-          ) : (
-            <h3>{draft.name || 'Unnamed'}</h3>
-          )}
+          {editing && <div className="photo-hint">Use your system screenshot shortcut, then press Ctrl+V or click Paste.</div>}
+          <h3>{[draft.first_name, draft.last_name].filter(Boolean).join(' ') || draft.name || 'Unnamed'}</h3>
           <div className="sub">{[draft.title, draft.org].filter(Boolean).join(' · ') || 'No organization'}</div>
         </div>
       </div>
@@ -367,6 +581,16 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
         )}
         {uidCopied && <span className="uid-note">Copied</span>}
         {uidError && <span className="uid-note error">{uidError}</span>}
+        {editing && (
+          <button
+            type="button"
+            className="btn sm"
+            onClick={handleGenerateUid}
+            title="Generate a new UUID (applied on Save)"
+          >
+            New UUID
+          </button>
+        )}
         {draft.file_path && (
           <button
             className={'uid-box vcard-box' + (vcardCopied ? ' copied' : '')}
@@ -386,36 +610,43 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
 
       {editing && (
         <div className="edit-form">
+          <label>Last name</label>
+          <input className="edit-input" value={draft.last_name || ''} onChange={e => update('last_name', e.target.value)} />
+          <label>First name</label>
+          <input className="edit-input" value={draft.first_name || ''} onChange={e => update('first_name', e.target.value)} />
           <label>Nickname</label>
           <input className="edit-input" value={draft.nickname || ''} onChange={e => update('nickname', e.target.value)} />
+
+          <label>Phone</label>
+          <input className="edit-input" value={(draft.phones && draft.phones[0]?.value) || ''} onChange={e => {
+            const v = e.target.value
+            setDraft(d => ({ ...d, phones: v ? [{ type: 'cell', value: v }] : [] }))
+          }} />
+
+          <label>Email</label>
+          <input className="edit-input" value={(draft.emails && draft.emails[0]?.value) || ''} onChange={e => {
+            const v = e.target.value
+            setDraft(d => ({ ...d, emails: v ? [{ type: 'home', value: v }] : [] }))
+          }} />
+
+          <label>Address</label>
+          <input className="edit-input" value={(draft.addresses && draft.addresses[0]?.value) || ''} onChange={e => {
+            const v = e.target.value
+            setDraft(d => ({ ...d, addresses: v ? [{ type: 'home', value: v }] : [] }))
+          }} />
+
+          <label>Anniversary</label>
+          <input className="edit-input" placeholder="YYYY-MM-DD, --MM-DD, or text=..." value={draft.anniversary || ''} onChange={e => update('anniversary', e.target.value)} />
+          <label>Birthday</label>
+          <input className="edit-input" placeholder="YYYY-MM-DD, --MM-DD, or text=..." value={draft.bday || ''} onChange={e => update('bday', e.target.value)} />
+
           <label>Organization</label>
           <input className="edit-input" value={draft.org || ''} onChange={e => update('org', e.target.value)} />
           <label>Title</label>
           <input className="edit-input" value={draft.title || ''} onChange={e => update('title', e.target.value)} />
           <label>Role</label>
           <input className="edit-input" value={draft.role || ''} onChange={e => update('role', e.target.value)} />
-          <label>Email</label>
-          <input className="edit-input" value={(draft.emails && draft.emails[0]?.value) || ''} onChange={e => {
-            const v = e.target.value
-            setDraft(d => ({ ...d, emails: v ? [{ type: 'home', value: v }] : [] }))
-          }} />
-          <label>Phone</label>
-          <input className="edit-input" value={(draft.phones && draft.phones[0]?.value) || ''} onChange={e => {
-            const v = e.target.value
-            setDraft(d => ({ ...d, phones: v ? [{ type: 'cell', value: v }] : [] }))
-          }} />
-          <label>Birthday</label>
-          <input className="edit-input" value={draft.bday || ''} onChange={e => update('bday', e.target.value)} />
-          <label>URL</label>
-          <input className="edit-input" value={draft.url || ''} onChange={e => update('url', e.target.value)} />
-          <label>Note</label>
-          <textarea className="edit-input" rows={3} value={draft.note || ''} onChange={e => update('note', e.target.value)} />
-          <label>Categories</label>
-          <CategoryPicker
-            categories={graph.categories || []}
-            value={draft.categories || []}
-            onChange={cats => setDraft(d => ({ ...d, categories: cats }))}
-          />
+
           <label>Private fields</label>
           {normalizePrivateFields(draft.private_fields).map(f => (
             <div key={f.key} style={{ marginBottom: 8 }}>
@@ -435,6 +666,22 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
               />
             </div>
           ))}
+
+          <label>URL</label>
+          <input className="edit-input" value={draft.url || ''} onChange={e => update('url', e.target.value)} />
+
+          <label>Categories</label>
+          <CategoryPicker
+            categories={graph.categories || []}
+            value={draft.categories || []}
+            onChange={cats => setDraft(d => ({ ...d, categories: cats }))}
+          />
+
+          <label>Note</label>
+          <textarea className="edit-input" rows={3} value={draft.note || ''} onChange={e => update('note', e.target.value)} />
+
+          {attachmentsBlock}
+
           <div className="btn-row" style={{ marginTop: 12 }}>
             <button className="btn primary" onClick={handleSave} disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
             <button className="btn" onClick={() => { const c = graph.contactById.get(selected.personId); setDraft(c ? { ...c, categories: [...(c.categories || [])], private_fields: normalizePrivateFields(c.private_fields) } : null); setEditing(false) }}>Cancel</button>
@@ -444,17 +691,72 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
 
       {!editing && (
         <div>
+          {draft.nickname && <div className="kv"><div className="line"><span className="tagtype">Nickname</span><span>{draft.nickname}</span></div></div>}
           {draft.phones?.length > 0 && (
             <div className="kv">
-              <h4>Phones</h4>
-              {draft.phones.map((p, i) => (
-                <div className="line" key={i}><span className="tagtype">{p.type}</span><span>{p.value}</span></div>
-              ))}
+              <h4>Phone</h4>
+              {draft.phones.map((p, i) => {
+                const k = String(i)
+                const msg = callMsg?.key === k ? callMsg : (smsMsg?.key === k ? smsMsg : null)
+                return (
+                  <div key={i} className="phone-entry">
+                    <div className="line phone-line">
+                      <span className="tagtype">{p.type}</span>
+                      <span className="phone-value">{p.value}</span>
+                      {p.value && (
+                        <>
+                          <button
+                            type="button"
+                            className="btn sm call-btn"
+                            onClick={() => handleCallPhone(k, p.value)}
+                            disabled={callBusy === k}
+                            title={`Call ${p.value} via adb`}
+                            aria-label={`Call ${p.value}`}
+                          >{callBusy === k ? '…' : '📞'}</button>
+                          <button
+                            type="button"
+                            className="btn sm call-btn"
+                            onClick={() => handleEndCall(k)}
+                            disabled={endBusy === k}
+                            title="End call via adb"
+                            aria-label="End call"
+                          >{endBusy === k ? '…' : '⏹'}</button>
+                          <button
+                            type="button"
+                            className="btn sm call-btn"
+                            onClick={() => setSmsOpen(o => ({ ...o, [k]: !o[k] }))}
+                            title={`Send SMS to ${p.value}`}
+                            aria-label={`Send SMS to ${p.value}`}
+                          >💬</button>
+                        </>
+                      )}
+                      {msg && <span className={`call-msg ${msg.ok ? 'ok' : 'err'}`}>{msg.text}</span>}
+                    </div>
+                    {smsOpen[k] && p.value && (
+                      <div className="sms-compose">
+                        <input
+                          className="edit-input sms-input"
+                          value={smsDrafts[k] || ''}
+                          onChange={e => setSmsDrafts(d => ({ ...d, [k]: e.target.value }))}
+                          placeholder="Message text…"
+                          onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSendSms(k, p.value) } }}
+                        />
+                        <div className="btn-row">
+                          <button type="button" className="btn sm primary" onClick={() => handleSendSms(k, p.value)} disabled={smsBusy === k || !(smsDrafts[k] || '').trim()}>
+                            {smsBusy === k ? 'Sending…' : 'Send'}
+                          </button>
+                          <button type="button" className="btn sm" onClick={() => { setSmsOpen(o => ({ ...o, [k]: false })); setSmsMsg(m => (m?.key === k ? null : m)) }}>Cancel</button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )
+              })}
             </div>
           )}
           {draft.emails?.length > 0 && (
             <div className="kv">
-              <h4>Emails</h4>
+              <h4>Email</h4>
               {draft.emails.map((e, i) => (
                 <div className="line" key={i}><span className="tagtype">{e.type}</span><span>{e.value}</span></div>
               ))}
@@ -462,83 +764,19 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
           )}
           {draft.addresses?.length > 0 && (
             <div className="kv">
-              <h4>Addresses</h4>
+              <h4>Address</h4>
               {draft.addresses.map((a, i) => (
                 <div className="line" key={i}><span className="tagtype">{a.type}</span><span>{a.value}</span></div>
               ))}
             </div>
           )}
-          {(draft.url || draft.bday || draft.anniversary) && (
+          {draft.anniversary && <div className="kv"><div className="line"><span className="tagtype">Anniversary</span><span>{draft.anniversary}</span></div></div>}
+          {draft.bday && <div className="kv"><div className="line"><span className="tagtype">Birthday</span><span>{draft.bday}</span></div></div>}
+          {(draft.org || draft.title || draft.role) && (
             <div className="kv">
-              {draft.url && <div className="line"><span className="tagtype">URL</span><span>{draft.url}</span></div>}
-              {draft.bday && <div className="line"><span className="tagtype">Birthday</span><span>{draft.bday}</span></div>}
-              {draft.anniversary && <div className="line"><span className="tagtype">Anniversary</span><span>{draft.anniversary}</span></div>}
-            </div>
-          )}
-          {draft.note && (
-            <div className="kv">
-              <h4>Note</h4>
-              <div className="note">{draft.note}</div>
-            </div>
-          )}
-
-          <div className="kv attachments">
-            <h4>Attachments</h4>
-            {!(draft.has_uid && draft.uid) ? (
-              <div className="hint">Create a UID to enable attachments.</div>
-            ) : (
-              <>
-                <div className="btn-row" style={{ marginBottom: 8 }}>
-                  <button className="btn sm" onClick={openNote}>{attachments?.note?.exists ? 'Edit note' : 'Add note'}</button>
-                  <button className="btn sm" onClick={openFolderHandler}>Open folder</button>
-                  <button className="btn sm" onClick={() => loadAttachments(draft.uid)} disabled={attLoading}>{attLoading ? '…' : 'Refresh'}</button>
-                </div>
-                {attError && <div className="photo-error">{attError}</div>}
-                {noteError && <div className="photo-error">{noteError}</div>}
-                {noteOpen && (
-                  <div className="note-editor">
-                    <textarea
-                      className="edit-input"
-                      rows={8}
-                      value={noteDraft}
-                      onChange={e => setNoteDraft(e.target.value)}
-                      placeholder="Write markdown note…"
-                    />
-                    <div className="btn-row" style={{ marginTop: 8 }}>
-                      <button className="btn sm primary" onClick={saveNoteHandler} disabled={noteSaving}>{noteSaving ? 'Saving…' : 'Save note'}</button>
-                      <button className="btn sm" onClick={() => { setNoteOpen(false); setNoteError('') }}>Cancel</button>
-                    </div>
-                  </div>
-                )}
-                {attachments?.files?.length > 0 ? (
-                  <div className="att-list">
-                    {attachments.files.map(f => (
-                      <a
-                        key={f.name}
-                        className="att-file"
-                        href={attachmentUrl(draft.uid, f.name)}
-                        target="_blank"
-                        rel="noreferrer"
-                        title={f.name}
-                      >
-                        <span className="att-name">{f.name}</span>
-                        <span className="att-meta">{Math.ceil((f.size || 0) / 1024)} KB</span>
-                      </a>
-                    ))}
-                  </div>
-                ) : (
-                  !attLoading && <div className="hint">No attachment files. Use Open folder, drop files in, then Refresh.</div>
-                )}
-              </>
-            )}
-          </div>
-
-          {draft.categories?.length > 0 && (
-            <div className="kv">
-              <h4>Categories</h4>
-              <div className="chip-row">
-                {draft.categories.map(t => <span className="chip" key={t}>{t}</span>)}
-              </div>
+              {draft.org && <div className="line"><span className="tagtype">Organization</span><span>{draft.org}{draft.dept ? ` / ${draft.dept}` : ''}</span></div>}
+              {draft.title && <div className="line"><span className="tagtype">Title</span><span>{draft.title}</span></div>}
+              {draft.role && <div className="line"><span className="tagtype">Role</span><span>{draft.role}</span></div>}
             </div>
           )}
           {(() => {
@@ -547,7 +785,7 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
             return (
               <div className="kv">
                 <h4>
-                  Private
+                  Private fields
                   <button className="btn sm" style={{ marginLeft: 8, padding: '1px 8px', fontSize: 11 }} onClick={() => setShowPrivate(v => !v)}>
                     {showPrivate ? 'Hide' : 'Show'}
                   </button>
@@ -558,7 +796,25 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
               </div>
             )
           })()}
-          {!editing && vcardQr && (
+          {draft.url && <div className="kv"><div className="line"><span className="tagtype">URL</span><span>{draft.url}</span></div></div>}
+          {draft.categories?.length > 0 && (
+            <div className="kv">
+              <h4>Categories</h4>
+              <div className="chip-row">
+                {draft.categories.map(t => <span className="chip" key={t}>{t}</span>)}
+              </div>
+            </div>
+          )}
+          {draft.note && (
+            <div className="kv">
+              <h4>Note</h4>
+              <div className="note">{draft.note}</div>
+            </div>
+          )}
+
+          {attachmentsBlock}
+
+          {vcardQr && (
             <div className="qr-block">
               <div className="uid-label">QR</div>
               <div className="qr-code">
