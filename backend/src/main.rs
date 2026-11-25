@@ -75,6 +75,31 @@ pub struct Contact {
     pub photo_type: Option<String>,
 }
 
+/// Minimal payload for creating a card from the "+ New" row.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NewContact {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub nickname: String,
+    #[serde(default)]
+    pub org: String,
+    #[serde(default)]
+    pub dept: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub bday: String,
+    #[serde(default)]
+    pub categories: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GraphNode {
     pub id: String,
@@ -442,6 +467,53 @@ fn load_all() -> HashMap<String, Contact> {
         }
     }
     map
+}
+
+fn normalize_categories (raw: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for cat in raw {
+        let cleaned = cat.replace(',', " ").trim().to_string();
+        if !cleaned.is_empty() && seen.insert(cleaned.clone()) {
+            out.push(cleaned);
+        }
+    }
+    out
+}
+
+/// Builds a fresh card from the "+ New" payload. Returns None when the name is
+/// blank, so the caller can answer 400 without generating a file.
+fn new_contact_from (uid: String, file_path: PathBuf, p: &NewContact) -> Option<Contact> {
+    let name = p.name.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    Some(Contact {
+        id: uid.clone(),
+        uid,
+        has_uid: true,
+        file_path: file_path.to_string_lossy().to_string(),
+        n: String::new(),
+        name,
+        org: p.org.trim().to_string(),
+        dept: p.dept.trim().to_string(),
+        title: p.title.trim().to_string(),
+        role: p.role.trim().to_string(),
+        nickname: p.nickname.trim().to_string(),
+        note: p.note.trim().to_string(),
+        url: p.url.trim().to_string(),
+        bday: p.bday.trim().to_string(),
+        anniversary: String::new(),
+        photo: String::new(),
+        phones: Vec::new(),
+        emails: Vec::new(),
+        addresses: Vec::new(),
+        categories: normalize_categories(&p.categories),
+        related: Vec::new(),
+        extras: Vec::new(),
+        photo_b64: None,
+        photo_type: None,
+    })
 }
 
 fn serialize_vcard(c: &Contact) -> String {
@@ -1580,6 +1652,42 @@ async fn handle(req: Request<Body>, db: Db) -> Result<Response<Body>, hyper::Err
     }
 
     // PUT /api/contacts/:uid
+    // POST /api/contacts  (create a card; the server assigns the UUID and file)
+    if method == Method::POST && path == "/api/contacts" {
+        let body_bytes = hyper::body::to_bytes(req.into_body()).await.unwrap_or_default();
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        let payload: NewContact = match serde_json::from_str(&body_str) {
+            Ok(c) => c,
+            Err(_) => return Ok(text_response(StatusCode::BAD_REQUEST, "bad json")),
+        };
+        if payload.name.trim().is_empty() {
+            return Ok(text_response(StatusCode::BAD_REQUEST, "name required"));
+        }
+        let mut db = db.lock().unwrap();
+        let mut uid = generate_uuid_v4();
+        let mut guard = 0;
+        while db.contains_key(&uid) && guard < 8 {
+            uid = generate_uuid_v4();
+            guard += 1;
+        }
+        let file_path = PathBuf::from(VCF_DIR).join(format!("{}.vcf", uid));
+        if file_path.exists() {
+            return Ok(text_response(StatusCode::CONFLICT, "uid collision"));
+        }
+        let contact = match new_contact_from(uid, file_path.clone(), &payload) {
+            Some(c) => c,
+            None => return Ok(text_response(StatusCode::BAD_REQUEST, "name required")),
+        };
+        if let Err(e) = fs::write(&file_path, serialize_vcard(&contact)) {
+            return Ok(text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("write error: {}", e),
+            ));
+        }
+        db.insert(contact.uid.clone(), contact.clone());
+        return Ok(json_response(StatusCode::CREATED, &contact));
+    }
+
     if method == Method::PUT && path.starts_with("/api/contacts/") {
         let uid = urldecode(&path["/api/contacts/".len()..]);
         let body_bytes = hyper::body::to_bytes(req.into_body()).await.unwrap_or_default();
@@ -1748,5 +1856,53 @@ mod photo_tests {
         assert!(out.contains("NOTE:hi"));
         std::fs::remove_file(&path).ok();
         std::fs::remove_dir(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod create_tests {
+    use super::*;
+
+    fn payload(name: &str, cats: &[&str]) -> NewContact {
+        NewContact {
+            name: name.into(),
+            categories: cats.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn blank_name_is_rejected() {
+        let p = payload("   ", &["church"]);
+        assert!(new_contact_from("u1".into(), PathBuf::from("/tmp/u1.vcf"), &p).is_none());
+    }
+
+    #[test]
+    fn trims_fields_and_normalizes_categories() {
+        let p = payload("  张伟 ", &["church", " church ", "", "a,b", "church"]);
+        let c = new_contact_from("u1".into(), PathBuf::from("/tmp/u1.vcf"), &p).unwrap();
+        assert_eq!(c.name, "张伟");
+        assert_eq!(c.uid, "u1");
+        assert_eq!(c.id, "u1");
+        assert!(c.has_uid);
+        // commas would split the CATEGORIES line, duplicates and blanks dropped
+        assert_eq!(c.categories, vec!["church", "a b"]);
+        assert!(c.photo_b64.is_none());
+        assert_eq!(c.phones.len(), 0);
+    }
+
+    #[test]
+    fn serializes_a_valid_minimal_card() {
+        let p = payload("Li Lei", &["church"]);
+        let c = new_contact_from("u2".into(), PathBuf::from("/tmp/u2.vcf"), &p).unwrap();
+        let out = serialize_vcard(&c);
+        assert!(out.starts_with("BEGIN:VCARD\nVERSION:4.0\n"));
+        assert!(out.contains("UID:u2\n"));
+        assert!(out.contains("FN:Li Lei\n"));
+        assert!(out.contains("CATEGORIES:church\n"));
+        assert!(out.contains("REV:"));
+        assert!(out.ends_with("END:VCARD\n"));
+        assert!(!out.contains("PHOTO"));
+        assert_eq!(out.matches("UID:").count(), 1);
     }
 }

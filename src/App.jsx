@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { buildGraph } from './lib/graph.js'
-import { fetchContacts, reloadContacts, saveContact, createUid, savePhoto, fetchLayout, recomputeLayout } from './lib/api.js'
+import { fetchContacts, reloadContacts, saveContact, createUid, createContact, savePhoto, fetchLayout, recomputeLayout } from './lib/api.js'
 import GraphView from './components/GraphView.jsx'
 import Sidebar from './components/Sidebar.jsx'
 import DetailPanel from './components/DetailPanel.jsx'
@@ -192,6 +192,21 @@ export default function App () {
     }
   }, [])
 
+  // Creates a card, reloads the vault (so the layout recomputes for the new
+  // node) and centres it. The detail panel opens on the new person.
+  const onCreateContact = async (fields) => {
+    try {
+      const saved = await createContact(fields)
+      await load()
+      focusPerson(saved)
+      setError(null)
+      return saved
+    } catch (e) {
+      setError('Create failed: ' + e.message)
+      throw e
+    }
+  }
+
   const onDragOver = e => {
     e.preventDefault()
     if ([...e.dataTransfer.types].includes('Files')) setDragging(true)
@@ -220,6 +235,7 @@ export default function App () {
         onRelayout={async () => { try { const pos = await recomputeLayout(); setPositions(pos) } catch(e){} ; actionsRef.current?.relayout() }}
         onFit={() => actionsRef.current?.fit()}
         onReload={load}
+        onCreateContact={onCreateContact}
         hasData={contacts.length > 0}
         error={error}
         loading={loading}

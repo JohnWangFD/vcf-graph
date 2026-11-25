@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { fetchContact } from '../lib/api.js'
 import { fileToSquareJpeg } from '../lib/image.js'
+import CategoryPicker from './CategoryPicker.jsx'
 
 function Avatar ({ contact, size = 48 }) {
   if (contact.photo) {
@@ -179,15 +180,6 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
 
   const update = (field, value) => setDraft(d => ({ ...d, [field]: value }))
 
-  const addCategory = (cat) => {
-    const c = cat.trim()
-    if (!c) return
-    setDraft(d => d.categories.includes(c) ? d : { ...d, categories: [...d.categories, c] })
-  }
-  const removeCategory = (cat) => {
-    setDraft(d => ({ ...d, categories: d.categories.filter(x => x !== cat) }))
-  }
-
   const handleSave = async () => {
     if (onSave) await onSave(draft)
     setEditing(false)
@@ -296,19 +288,11 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
           <label>Note</label>
           <textarea className="edit-input" rows={3} value={draft.note || ''} onChange={e => update('note', e.target.value)} />
           <label>Categories</label>
-          <div className="chip-row">
-            {(draft.categories || []).map(t => (
-              <span key={t} className="chip editable">
-                {t}
-                <button onClick={() => removeCategory(t)}>✕</button>
-              </span>
-            ))}
-          </div>
-          <div className="add-cat">
-            <input className="edit-input" placeholder="Add category…" onKeyDown={e => {
-              if (e.key === 'Enter') { addCategory(e.target.value); e.target.value = '' }
-            }} />
-          </div>
+          <CategoryPicker
+            categories={graph.categories || []}
+            value={draft.categories || []}
+            onChange={cats => setDraft(d => ({ ...d, categories: cats }))}
+          />
           <div className="btn-row" style={{ marginTop: 12 }}>
             <button className="btn primary" onClick={handleSave} disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
             <button className="btn" onClick={() => { setDraft(graph.contactById.get(selected.personId)); setEditing(false) }}>Cancel</button>

@@ -45,6 +45,17 @@ export async function saveContact(contact) {
   return r.json()
 }
 
+// Creates a card; the backend assigns a UUID v4 and writes <uuid>.vcf.
+export async function createContact(fields) {
+  const r = await fetch(`${BASE}/api/contacts`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(fields)
+  })
+  if (!r.ok) throw new Error('HTTP ' + r.status)
+  return r.json()
+}
+
 // Creates a UID only when the vCard has none; the backend edits just the UID line.
 export async function createUid(id) {
   const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/uid`, {

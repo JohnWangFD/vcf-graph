@@ -1,20 +1,51 @@
-import { useRef } from 'react'
+import { useRef, useState } from 'react'
+import CategoryPicker from './CategoryPicker.jsx'
 
 export default function Sidebar ({
   stats, categories, filters,
   onToggleCategory, onDisableAllCategories, onEnableAllCategories, onCollapseChange, onHidePersonWhenAllCategoriesHiddenChange,
   search, onSearchChange,
-  onRelayout, onFit, onReload, hasData, error, loading
+  onRelayout, onFit, onReload, onCreateContact, hasData, error, loading
 }) {
   const inputRef = useRef(null)
+  const [newOpen, setNewOpen] = useState(false)
+  const [newName, setNewName] = useState('')
+  const [newCats, setNewCats] = useState([])
+  const [creating, setCreating] = useState(false)
+
+  const resetNew = () => {
+    setNewOpen(false)
+    setNewName('')
+    setNewCats([])
+  }
+
+  const submitNew = async e => {
+    e.preventDefault()
+    const name = newName.trim()
+    if (!name || creating) return
+    setCreating(true)
+    try {
+      await onCreateContact({ name, categories: newCats })
+      resetNew()
+    } catch {
+      // App shows the error; keep the row open so the input is not lost.
+    } finally {
+      setCreating(false)
+    }
+  }
 
   return (
     <aside className="sidebar">
       <div className="brand">
-        <span className="logo">◈</span>
+        <svg className="logo-mark" viewBox="0 0 64 64" aria-hidden="true">
+          <path d="M21 45 L32 18 L43 45" fill="none" stroke="currentColor" strokeWidth="5" strokeLinecap="round" strokeLinejoin="round" />
+          <circle cx="32" cy="18" r="6.5" fill="currentColor" />
+          <circle cx="21" cy="45" r="6" fill="currentColor" />
+          <circle cx="43" cy="45" r="6" fill="currentColor" />
+        </svg>
         <div>
-          <h1>VCF Social Graph</h1>
-          <p>person ↔ category map</p>
+          <h1>KinGraph</h1>
+          <p>people and their circles</p>
         </div>
       </div>
 
@@ -35,8 +66,32 @@ export default function Sidebar ({
       <section>
         <h2>Data</h2>
         <div className="btn-row">
-          <button className="btn primary" onClick={onReload} disabled={loading}>{loading ? 'Loading…' : 'Reload'}</button>
+          <button className="btn primary" onClick={() => setNewOpen(v => !v)} disabled={creating}>+ New</button>
+          <button className="btn" onClick={onReload} disabled={loading}>{loading ? 'Loading…' : 'Reload'}</button>
         </div>
+        {newOpen && (
+          <form className="new-contact" onSubmit={submitNew}>
+            <input
+              className="edit-input"
+              placeholder="Name"
+              value={newName}
+              autoFocus
+              onChange={e => setNewName(e.target.value)}
+            />
+            <CategoryPicker
+              categories={categories}
+              value={newCats}
+              onChange={setNewCats}
+              placeholder="Category (optional)"
+            />
+            <div className="btn-row">
+              <button className="btn primary" type="submit" disabled={creating || !newName.trim()}>
+                {creating ? 'Adding…' : 'Add'}
+              </button>
+              <button className="btn" type="button" onClick={resetNew} disabled={creating}>Cancel</button>
+            </div>
+          </form>
+        )}
         <p className="hint">Files are read from /home/dc/AI/friends by the Rust backend.</p>
       </section>
 
