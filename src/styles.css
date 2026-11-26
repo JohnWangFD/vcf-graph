@@ -80,6 +80,10 @@ section h2 .soft { opacity: .7; }
   font-size: 13px;
 }
 .search:focus { border-color: var(--accent); }
+.upcoming { margin-top: 10px; display: flex; flex-direction: column; gap: 2px; }
+.upcoming-title { font-size: 11px; font-weight: 700; letter-spacing: .02em; text-transform: uppercase; color: var(--muted); margin-bottom: 2px; }
+.upcoming-line { display: block; width: 100%; text-align: left; background: transparent; border: 0; color: var(--text); padding: 2px 0; cursor: pointer; font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+.upcoming-line:hover { color: var(--accent); text-decoration: underline; }
 .folder-select {
   width: 100%;
   background: var(--panel-2);
@@ -125,7 +129,15 @@ section h2 .soft { opacity: .7; }
 .section-head.nowrap { flex-wrap: nowrap; }
 .section-head.nowrap h2, .section-head.nowrap .btn-row { flex-wrap: nowrap; white-space: nowrap; }
 .btn.sm { padding: 4px 8px; font-size: 11px; }
+.phone-action { min-width: 30px; line-height: 1; }
+.phone-action.call-action:not(:disabled) { color: #1b7f3a; border-color: #2e7d32; background: rgba(46,125,50,.12); }
+.phone-action.call-action:not(:disabled):hover { background: rgba(46,125,50,.22); }
+.phone-action.end-action:not(:disabled) { color: #b3261e; border-color: #c62828; background: rgba(198,40,40,.12); }
+.phone-action.end-action:not(:disabled):hover { background: rgba(198,40,40,.22); }
+.phone-action:disabled { color: var(--muted); border-color: var(--border); background: var(--panel-2); opacity: .45; cursor: not-allowed; }
 .hint { color: var(--muted); font-size: 11.5px; margin: 8px 0 0; line-height: 1.45; }
+.hint.ok { color: var(--ok, #4caf50); }
+.hint.err { color: var(--danger, #e57373); }
 .check {
   display: flex;
   align-items: center;
@@ -443,6 +455,12 @@ section h2 .soft { opacity: .7; }
 /* ---------- editing ---------- */
 .edit-form { display: flex; flex-direction: column; gap: 8px; }
 .edit-form label { font-size: 11px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); margin-top: 4px; }
+.edit-row { display: grid; gap: 8px; }
+.edit-row-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.edit-row-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.edit-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.edit-field label { margin-top: 0; }
+@media (max-width: 700px) { .edit-row-3, .edit-row-2 { grid-template-columns: 1fr; } }
 .edit-input {
   width: 100%;
   background: var(--panel-2);

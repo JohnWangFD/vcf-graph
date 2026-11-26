@@ -57,14 +57,14 @@ export async function fetchAttachments(id) {
   return r.json()
 }
 
-export async function fetchNote(id) {
-  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/note`)
+export async function fetchLog(id) {
+  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/log`)
   if (!r.ok) throw new Error('HTTP ' + r.status)
   return r.json()
 }
 
-export async function saveNote(id, content) {
-  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/note`, {
+export async function saveLog(id, content) {
+  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/log`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ content })
@@ -87,6 +87,24 @@ export async function callPhone(phone, contactId = null) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body)
   })
+  if (!r.ok) throw new Error(await r.text().catch(() => 'HTTP ' + r.status))
+  return r.json()
+}
+
+export async function smartCall(phone, contactId = null) {
+  const body = { phone }
+  if (contactId) body.contactId = contactId
+  const r = await fetch(`${BASE}/api/adb/smart-call`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  })
+  if (!r.ok) throw new Error(await r.text().catch(() => 'HTTP ' + r.status))
+  return r.json()
+}
+
+export async function answerCall() {
+  const r = await fetch(`${BASE}/api/adb/answer`, { method: 'POST' })
   if (!r.ok) throw new Error(await r.text().catch(() => 'HTTP ' + r.status))
   return r.json()
 }

@@ -19,6 +19,7 @@ export default function App () {
   const [error, setError] = useState(null)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [callSessionActive, setCallSessionActive] = useState(false)
   const [hover, setHover] = useState(null) // { data, pos }
   const [hoverXY, setHoverXY] = useState(null) // clamped position for the hover card
   const hoverCardRef = useRef(null)
@@ -144,6 +145,11 @@ export default function App () {
   }
 
   const onNodeSelect = data => setSelected(data ? { ...data } : null)
+
+  const selectPersonById = useCallback(id => {
+    const c = contacts.find(x => (x.uid || x.id) === id)
+    if (c) focusPerson(c)
+  }, [contacts])
 
   const onSaveContact = useCallback(async (updated, originalId) => {
     setSaving(true)
@@ -277,6 +283,10 @@ export default function App () {
         hasData={contacts.length > 0}
         error={error}
         loading={loading}
+        callSessionActive={callSessionActive}
+        onCallSessionChange={setCallSessionActive}
+        contacts={contacts}
+        onSelectPerson={selectPersonById}
       />
 
       <main className="main">
@@ -359,6 +369,8 @@ export default function App () {
           onSavePhoto={onSavePhoto}
           onCreateUid={onCreateUid}
           saving={saving}
+          callSessionActive={callSessionActive}
+          onCallSessionChange={setCallSessionActive}
         />
       </main>
     </div>

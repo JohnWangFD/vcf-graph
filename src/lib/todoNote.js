@@ -1,0 +1,73 @@
+function normalizeNoteText(text) {
+  return String(text ?? '').replace(/\\n/g, '\n').replace(/\r\n?/g, '\n')
+}
+
+export function splitTodoNote(text) {
+  const raw = normalizeNoteText(text)
+  const lines = raw === '' ? [] : raw.split('\n')
+  const keep = []
+  const move = []
+  for (const line of lines) {
+    if (line.trim() === '') {
+      keep.push(line)
+      continue
+    }
+    if (/^\s*-\s*\[\s?\]\s+/.test(line) || /^\s*-\s*\[\s?\]\s*$/.test(line)) {
+      keep.push(line)
+      continue
+    }
+    move.push(line)
+  }
+  return { keepNote: keep.join('\n'), moveToLog: move.join('\n') }
+}
+
+export function appendToLog(existing, addition) {
+  const add = String(addition ?? '').replace(/\r\n?/g, '\n')
+  if (add === '') return String(existing ?? '')
+  const base = String(existing ?? '').replace(/\r\n?/g, '\n')
+  if (base === '') return add
+  const sep = base.endsWith('\n') ? '' : '\n'
+  return base + sep + add
+}
+
+function parseTodoDate(line) {
+  const m = String(line || '').match(/^\s*-\s*\[\s?\]\s+(\d{4}-\d{2}-\d{2}|\d{8}|\d{4}\/\d{2}\/\d{2})(?:[ T](\d{2}:\d{2}))?/)
+  if (!m) return null
+  const raw = m[1]
+  let y, mo, d
+  if (/^\d{8}$/.test(raw)) { y = +raw.slice(0, 4); mo = +raw.slice(4, 6); d = +raw.slice(6, 8) }
+  else { const parts = raw.split(/[-/]/); y = +parts[0]; mo = +parts[1]; d = +parts[2] }
+  const dt = new Date(y, mo - 1, d)
+  if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null
+  return { year: y, month: mo, day: d, time: m[2] || '', key: `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}` }
+}
+
+export function extractUpcomingTodos(contacts, now = new Date()) {
+  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate())
+  const dayMs = 86400000
+  const keys = [0, 1].map(off => {
+    const dt = new Date(start.getTime() + off * dayMs)
+    return { key: `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`, when: off === 0 ? 'Today' : 'Tomorrow' }
+  })
+  const byKey = new Map(keys.map(k => [k.key, k.when]))
+  const out = []
+  for (const c of contacts || []) {
+    const note = normalizeNoteText(c?.note || '')
+    if (!note) continue
+    for (const line of note.split('\n')) {
+      if (!/^\s*-\s*\[\s?\]\s+/.test(line)) continue
+      const pd = parseTodoDate(line)
+      if (!pd) continue
+      const when = byKey.get(pd.key)
+      if (!when) continue
+      const text = line.replace(/^\s*-\s*\[\s?\]\s+/, '').trim()
+      out.push({ contactId: c.uid || c.id, name: c.name || 'Unnamed', when, date: pd.key, time: pd.time, text, line })
+    }
+  }
+  out.sort((a, b) => {
+    if (a.when !== b.when) return a.when === 'Today' ? -1 : 1
+    if (a.time !== b.time) return (a.time || '99:99').localeCompare(b.time || '99:99')
+    return a.name.localeCompare(b.name)
+  })
+  return out
+}

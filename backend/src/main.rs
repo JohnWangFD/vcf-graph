@@ -31,6 +31,12 @@ pub struct CompactContact {
     pub title: String,
     pub categories: Vec<String>,
     pub photo_url: Option<String>,
+    #[serde(default)]
+    pub bday: String,
+    #[serde(default)]
+    pub anniversary: String,
+    #[serde(default)]
+    pub note: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -152,6 +158,7 @@ struct AppState {
     root: PathBuf,
     db: HashMap<String, Contact>,
     recording: Option<ActiveRecording>,
+    dist_dir: Option<PathBuf>,
 }
 
 type State = Arc<Mutex<AppState>>;
@@ -265,6 +272,26 @@ fn name_parts_from_n_and_fn(n: &str, fn_name: &str) -> (String, String) {
     (String::new(), fn_name.to_string())
 }
 
+fn unescape_vcard_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') | Some('N') => out.push('\n'),
+                Some('\\') => out.push('\\'),
+                Some(',') => out.push(','),
+                Some(';') => out.push(';'),
+                Some(other) => { out.push('\\'); out.push(other); }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn parse_vcard(path: &PathBuf) -> Option<Contact> {
     let raw = fs::read_to_string(path).ok()?;
     let lines = unfold_lines(&raw);
@@ -355,8 +382,7 @@ fn parse_vcard(path: &PathBuf) -> Option<Contact> {
             }
             "BDAY" => bday = value.trim().to_string(),
             "ANNIVERSARY" => anniversary = value.trim().to_string(),
-            "NOTE" => note = value.replace("\n", "
-").trim().to_string(),
+            "NOTE" => note = unescape_vcard_text(value.trim()),
             "URL" => url = value.trim().to_string(),
             "PHOTO" => {
                 let v = value.trim();
@@ -629,17 +655,28 @@ fn choose_start_root(
     std::fs::canonicalize(&default).map_err(|e| format!("cannot resolve {}: {}", default.display(), e))
 }
 
+#[derive(Clone, Debug, Default)]
+struct CliArgs {
+    dir: Option<String>,
+    dist: Option<String>,
+    open: bool,
+    port: Option<u16>,
+}
+
 fn usage() -> String {
-    "usage: kingraph-backend [--dir PATH] [PATH]\n\n\
+    "usage: kingraph-backend [--dir PATH] [--dist DIR] [--open] [--port PORT] [PATH]\n\n\
      Scans PATH recursively for .vcf cards. Without an argument it uses\n\
-     $KINGRAPH_DIR, then the last used folder, then ~/Contacts.\n"
+     $KINGRAPH_DIR, then the last used folder, then ~/Contacts.\n\
+     --dist DIR   Serve frontend static files from DIR.\n\
+     --open       Open the UI in the default browser.\n\
+     --port PORT  Listen port (default: 8090, 0 = auto).\n"
         .to_string()
 }
 
-/// Parses `--dir PATH`, `--dir=PATH`, a single bare path, and `-h/--help`.
-fn parse_dir_arg() -> Result<Option<String>, String> {
+/// Parses CLI args.
+fn parse_cli_args() -> Result<CliArgs, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut dir: Option<String> = None;
+    let mut out = CliArgs::default();
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
@@ -647,24 +684,38 @@ fn parse_dir_arg() -> Result<Option<String>, String> {
             print!("{}", usage());
             std::process::exit(0);
         } else if a == "--dir" {
-            let Some(v) = args.get(i + 1) else {
-                return Err(format!("--dir needs a path\n\n{}", usage()));
-            };
-            dir = Some(v.clone());
+            let Some(v) = args.get(i + 1) else { return Err(format!("--dir needs a path\n\n{}", usage())); };
+            out.dir = Some(v.clone());
             i += 2;
             continue;
         } else if let Some(v) = a.strip_prefix("--dir=") {
-            dir = Some(v.to_string());
+            out.dir = Some(v.to_string());
+        } else if a == "--dist" {
+            let Some(v) = args.get(i + 1) else { return Err(format!("--dist needs a path\n\n{}", usage())); };
+            out.dist = Some(v.clone());
+            i += 2;
+            continue;
+        } else if let Some(v) = a.strip_prefix("--dist=") {
+            out.dist = Some(v.to_string());
+        } else if a == "--open" {
+            out.open = true;
+        } else if a == "--port" {
+            let Some(v) = args.get(i + 1) else { return Err(format!("--port needs a number\n\n{}", usage())); };
+            out.port = Some(v.parse::<u16>().map_err(|_| format!("invalid port: {}\n\n{}", v, usage()))?);
+            i += 2;
+            continue;
+        } else if let Some(v) = a.strip_prefix("--port=") {
+            out.port = Some(v.parse::<u16>().map_err(|_| format!("invalid port: {}\n\n{}", v, usage()))?);
         } else if a.starts_with('-') {
             return Err(format!("unknown option: {}\n\n{}", a, usage()));
-        } else if dir.is_none() {
-            dir = Some(a.clone());
+        } else if out.dir.is_none() {
+            out.dir = Some(a.clone());
         } else {
             return Err(format!("unexpected argument: {}\n\n{}", a, usage()));
         }
         i += 1;
     }
-    Ok(dir)
+    Ok(out)
 }
 
 fn load_all(root: &Path) -> HashMap<String, Contact> {
@@ -984,35 +1035,49 @@ fn attachment_content_type(name: &str) -> &'static str {
     }
 }
 
-fn attachment_list_for(vault_root: &Path, uid: &str) -> serde_json::Value {
+fn attachment_log_info(vault_root: &Path, uid: &str) -> (PathBuf, serde_json::Value) {
     let dir = person_attachments_dir(vault_root, uid);
-    let note_path = dir.join("note.md");
-    let note = if note_path.is_file() {
-        let content = std::fs::read_to_string(&note_path).unwrap_or_default();
+    let log_path = dir.join("log.md");
+    let legacy_note_path = dir.join("note.md");
+    let (path, name) = if log_path.is_file() {
+        (log_path, "log.md")
+    } else if legacy_note_path.is_file() {
+        (legacy_note_path, "note.md") // fallback read
+    } else {
+        (dir.join("log.md"), "log.md")
+    };
+    let log = if path.is_file() {
+        let content = std::fs::read_to_string(&path).unwrap_or_default();
         let collapsed: String = content.split_whitespace().collect::<Vec<_>>().join(" ");
         let preview = {
             let mut it = collapsed.chars();
             let s: String = it.by_ref().take(200).collect();
             if it.next().is_some() { format!("{}…", s) } else { s }
         };
-        let meta = std::fs::metadata(&note_path).ok();
+        let meta = std::fs::metadata(&path).ok();
         serde_json::json!({
             "exists": true,
-            "name": "note.md",
+            "name": name,
             "size": meta.as_ref().map(|m| m.len()).unwrap_or(0),
             "mtime": meta.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0),
             "preview": preview,
         })
     } else {
-        serde_json::json!({ "exists": false, "name": "note.md", "size": 0, "mtime": 0, "preview": "" })
+        serde_json::json!({ "exists": false, "name": "log.md", "size": 0, "mtime": 0, "preview": "" })
     };
+    (dir.join("log.md"), log)
+}
+
+fn attachment_list_for(vault_root: &Path, uid: &str) -> serde_json::Value {
+    let dir = person_attachments_dir(vault_root, uid);
+    let (_log_write_path, log) = attachment_log_info(vault_root, uid);
 
     let mut files: Vec<serde_json::Value> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.filter_map(|e| e.ok()) {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name == "note.md" { continue; }
+            if name == "log.md" || name == "note.md" { continue; }
             if name.starts_with('.') { continue; }
             let Ok(ft) = entry.file_type() else { continue };
             if !ft.is_file() { continue; }
@@ -1035,7 +1100,7 @@ fn attachment_list_for(vault_root: &Path, uid: &str) -> serde_json::Value {
     serde_json::json!({
         "uid": uid,
         "dir": rel_dir.to_string_lossy(),
-        "note": note,
+        "log": log,
         "files": files,
     })
 }
@@ -1728,6 +1793,9 @@ fn to_compact(c: &Contact) -> CompactContact {
         title: c.title.clone(),
         categories: c.categories.clone(),
         photo_url: photo_url_for(&c.uid, c.photo_b64.as_ref()),
+        bday: c.bday.clone(),
+        anniversary: c.anniversary.clone(),
+        note: c.note.clone(),
     }
 }
 
@@ -1876,18 +1944,35 @@ fn folder_listing(start: &Path, root: &Path) -> serde_json::Value {
     })
 }
 
+fn resolve_dist_dir(cli: &CliArgs) -> Option<PathBuf> {
+    let raw = cli.dist.clone().or_else(|| std::env::var("KINGRAPH_DIST").ok());
+    let p = if let Some(r) = raw {
+        PathBuf::from(r)
+    } else {
+        std::env::current_exe().ok()
+            .and_then(|exe| exe.parent().map(|p| p.join("dist")))
+            .filter(|p| p.is_dir())?
+    };
+    let p = if p.is_absolute() { p } else { std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(p) };
+    std::fs::canonicalize(&p).ok().filter(|p| p.is_dir())
+}
+
 #[tokio::main]
 async fn main() {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    let cli_dir = match parse_dir_arg() {
+    let cli = match parse_cli_args() {
         Ok(v) => v,
         Err(msg) => { eprintln!("{}", msg); std::process::exit(2); }
     };
-    let start = match choose_start_root(cli_dir, std::env::var("KINGRAPH_DIR").ok(), load_saved_root(), &home) {
+    let start = match choose_start_root(cli.dir.clone(), std::env::var("KINGRAPH_DIR").ok(), load_saved_root(), &home) {
         Ok(p) => p,
         Err(msg) => { eprintln!("{}", msg); std::process::exit(2); }
     };
     let _ = save_saved_root(&start);
+    let dist_dir = resolve_dist_dir(&cli);
+    if let Some(d) = &dist_dir {
+        println!("Serving dist: {}", d.display());
+    }
     println!("Vault start: {}", start.display());
 
     let state: State = Arc::new(Mutex::new(AppState {
@@ -1895,11 +1980,27 @@ async fn main() {
         root: start.clone(),
         db: load_all(&start),
         recording: None,
+        dist_dir,
     }));
     let state_clone = state.clone();
 
-    let addr = SocketAddr::from(([127, 0, 0, 1], 8090));
+    let requested_port = cli.port.unwrap_or(8090);
+    let mut bind_addr = SocketAddr::from(([127, 0, 0, 1], requested_port));
+    let builder = match Server::try_bind(&bind_addr) {
+        Ok(b) => b,
+        Err(_) if cli.port.is_none() || cli.port == Some(8090) => {
+            bind_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+            Server::try_bind(&bind_addr).unwrap_or_else(|e| { eprintln!("bind error: {}", e); std::process::exit(1); })
+        }
+        Err(e) => { eprintln!("bind error: {}", e); std::process::exit(1); }
+    };
+    let addr = builder.local_addr();
     println!("VCF backend listening on http://{} (root: {})", addr, start.display());
+
+    if cli.open {
+        let url = format!("http://{}/", addr);
+        let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+    }
 
     let make_svc = make_service_fn(move |_conn| {
         let state = state_clone.clone();
@@ -1911,7 +2012,7 @@ async fn main() {
         }
     });
 
-    let server = Server::bind(&addr).serve(make_svc);
+    let server = builder.serve(make_svc);
     if let Err(e) = server.await {
         eprintln!("server error: {}", e);
     }
@@ -1995,54 +2096,122 @@ fn default_record_device() -> Option<(String, String)> {
     Some((monitor_name, source_name))
 }
 
-fn find_bluez_record_device() -> Option<(String, String)> {
-    let sources = pactl_json(&["-f", "json", "list", "sources"])?;
-    let sinks = pactl_json(&["-f", "json", "list", "sinks"])?;
-    let source_arr = sources.as_array()?;
-    let sink_arr = sinks.as_array()?;
-
-    let pick_source = source_arr.iter().find(|s| is_bluez_hfp(s))
-        .or_else(|| source_arr.iter().find(|s| is_bluez_audio(s) && !json_str(s, "name").contains(".monitor")));
-    let pick_sink = sink_arr.iter().find(|s| is_bluez_hfp(s))
-        .or_else(|| sink_arr.iter().find(|s| is_bluez_audio(s)));
-
-    if let (Some(src), Some(sink)) = (pick_source, pick_sink) {
-        let source_name = json_str(src, "name");
-        let sink_name = json_str(sink, "name");
-        if !source_name.is_empty() && !sink_name.is_empty() {
-            let monitor = format!("{}.monitor", sink_name);
-            let monitor_name = source_arr.iter()
-                .find(|s| json_str(s, "name") == monitor)
-                .map(|s| json_str(s, "name"))
-                .unwrap_or(monitor);
-            return Some((monitor_name, source_name));
+fn find_record_device() -> Option<(String, String)> {
+    let sources = pactl_json(&["-f", "json", "list", "sources"]);
+    let sinks = pactl_json(&["-f", "json", "list", "sinks"]);
+    if let (Some(sources), Some(sinks)) = (sources.as_ref(), sinks.as_ref()) {
+        let source_arr = sources.as_array();
+        let sink_arr = sinks.as_array();
+        if let (Some(source_arr), Some(sink_arr)) = (source_arr, sink_arr) {
+            let pick_source = source_arr.iter().find(|s| is_bluez_hfp(s))
+                .or_else(|| source_arr.iter().find(|s| is_bluez_audio(s) && !json_str(s, "name").contains(".monitor")));
+            let pick_sink = sink_arr.iter().find(|s| is_bluez_hfp(s))
+                .or_else(|| sink_arr.iter().find(|s| is_bluez_audio(s)));
+            if let (Some(src), Some(sink)) = (pick_source, pick_sink) {
+                let source_name = json_str(src, "name");
+                let sink_name = json_str(sink, "name");
+                if !source_name.is_empty() && !sink_name.is_empty() {
+                    let monitor = format!("{}.monitor", sink_name);
+                    let monitor_name = source_arr.iter()
+                        .find(|s| json_str(s, "name") == monitor)
+                        .map(|s| json_str(s, "name"))
+                        .unwrap_or(monitor);
+                    return Some((monitor_name, source_name));
+                }
+            }
         }
     }
-
-    // Audio-gateway/car-kit mode: computer acts as headset; bluez nodes may not exist.
-    if has_connected_bluez_call_card() {
-        return default_record_device();
-    }
-    None
+    // Fallback: default sink monitor + default source (no Bluetooth required).
+    default_record_device()
 }
 
-fn start_call_recording(state: &State, uid: &str) -> serde_json::Value {
-    let (monitor, mic) = match find_bluez_record_device() {
+fn recording_timestamp() -> String {
+    if let Ok(out) = std::process::Command::new("date").args(["+%Y%m%d-%H%M%S"]).output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() { return s; }
+        }
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .to_string()
+}
+
+fn sanitize_phone_for_filename(phone: &str) -> String {
+    let mut out = String::with_capacity(phone.len());
+    for (i, ch) in phone.chars().enumerate() {
+        if ch == '+' && i == 0 { out.push(ch); }
+        else if ch.is_ascii_digit() { out.push(ch); }
+    }
+    out
+}
+
+fn sanitize_device_name_for_filename(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut last_us = false;
+    for ch in name.chars() {
+        let ok = ch.is_ascii_alphanumeric() || ch == '.' || ch == '-' || ch == '_';
+        let c = if ok { ch } else { '_' };
+        if c == '_' {
+            if !last_us { out.push('_'); }
+            last_us = true;
+        } else {
+            out.push(c);
+            last_us = false;
+        }
+    }
+    let trimmed = out.trim_matches('_').to_string();
+    if trimmed.is_empty() { "device".to_string() } else { trimmed.chars().take(80).collect() }
+}
+
+fn unique_path(dir: &Path, filename: &str) -> PathBuf {
+    let p = dir.join(filename);
+    if !p.exists() { return p; }
+    let stem = Path::new(filename).file_stem().and_then(|s| s.to_str()).unwrap_or("recording");
+    let ext = Path::new(filename).extension().and_then(|s| s.to_str()).unwrap_or("m4a");
+    for i in 1..1000 {
+        let cand = dir.join(format!("{}-{}.{}", stem, i, ext));
+        if !cand.exists() { return cand; }
+    }
+    dir.join(format!("{}-{}.{}", stem, std::process::id(), ext))
+}
+
+fn recording_filename(phone: &str, action: &str, sink_name: &str, source_name: &str, ts: &str) -> String {
+    let action = if action == "answer" { "answer" } else { "call" };
+    let sink = sanitize_device_name_for_filename(sink_name);
+    let source = sanitize_device_name_for_filename(source_name);
+    let phone_part = sanitize_phone_for_filename(phone);
+    if phone_part.is_empty() {
+        format!("{}_{}_{}_{}.m4a", action, sink, source, ts)
+    } else {
+        format!("{}_{}_{}_{}_{}.m4a", phone_part, action, sink, source, ts)
+    }
+}
+
+fn start_call_recording(state: &State, uid: &str, phone: &str, action: &str) -> serde_json::Value {
+    let (monitor, mic) = match find_record_device() {
         Some(v) => v,
-        None => return serde_json::json!({ "status": "skipped_no_bluetooth", "message": "No connected BlueZ HFP/HSP device; not recording" }),
+        None => return serde_json::json!({ "status": "failed", "message": "No audio sink/source available for recording" }),
     };
 
     let root = { state.lock().unwrap().root.clone() };
-    let dir = person_attachments_dir(&root, uid);
+    let dir = if uid.trim().is_empty() {
+        root.join("attachments")
+    } else {
+        person_attachments_dir(&root, uid)
+    };
     if let Err(e) = std::fs::create_dir_all(&dir) {
         return serde_json::json!({ "status": "failed", "message": format!("attachment dir failed: {}", e) });
     }
 
-    let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-    // human-readable UTC-ish timestamp without extra deps
-    let filename = format!("call-{}.m4a", ts);
-    let final_path = dir.join(&filename);
-    let temp_path = std::env::temp_dir().join(format!("kingraph-rec-{}-{}.m4a", uid, ts));
+    let ts = recording_timestamp();
+    let filename = recording_filename(phone, action, &monitor, &mic, &ts);
+    let final_path = unique_path(&dir, &filename);
+    let final_name = final_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(filename);
+    let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let temp_path = std::env::temp_dir().join(format!("kingraph-rec-{}-{}.m4a", std::process::id(), epoch));
 
     // Stop any existing recording first.
     let _ = stop_call_recording(state);
@@ -2070,13 +2239,14 @@ fn start_call_recording(state: &State, uid: &str) -> serde_json::Value {
         temp_path: temp_path.clone(),
         final_path: final_path.clone(),
         uid: uid.to_string(),
-        started_at: ts,
+        started_at: epoch,
     });
     serde_json::json!({
         "status": "started",
-        "file": filename,
+        "file": final_name,
         "monitor": monitor,
         "mic": mic,
+        "action": action,
     })
 }
 
@@ -2120,6 +2290,54 @@ fn stop_call_recording(state: &State) -> serde_json::Value {
     }
     let name = rec.final_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     serde_json::json!({ "status": "saved", "file": name, "uid": rec.uid })
+}
+
+fn adb_shell(args: &[&str]) -> Result<std::process::Output, std::io::Error> {
+    let mut cmd = std::process::Command::new("adb");
+    cmd.arg("shell");
+    for a in args { cmd.arg(a); }
+    cmd.output()
+}
+
+fn parse_call_state(dumpsys: &str) -> Option<i32> {
+    let mut states: Vec<i32> = Vec::new();
+    for line in dumpsys.lines() {
+        if let Some(pos) = line.find("mCallState=") {
+            let rest = &line[pos + "mCallState=".len()..];
+            let num: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
+            if let Ok(n) = num.parse::<i32>() { states.push(n); }
+        }
+    }
+    if states.is_empty() { return None; }
+    // Prefer Ringing(1) or Offhook(2) over Idle(0)
+    if states.iter().any(|s| *s == 1) { return Some(1); }
+    if states.iter().any(|s| *s == 2) { return Some(2); }
+    states.into_iter().next()
+}
+
+fn parse_incoming_number(dumpsys: &str) -> Option<String> {
+    for line in dumpsys.lines() {
+        if let Some(pos) = line.find("mCallIncomingNumber=") {
+            let rest = &line[pos + "mCallIncomingNumber=".len()..];
+            let raw: String = rest.chars().take_while(|c| !c.is_whitespace() && *c != ',').collect();
+            let raw = raw.trim();
+            if raw.is_empty() || raw == "null" || raw == "-1" { continue; }
+            let sanitized = sanitize_phone_for_filename(raw);
+            if !sanitized.is_empty() { return Some(sanitized); }
+        }
+    }
+    None
+}
+
+fn dumpsys_telephony_registry() -> Result<String, String> {
+    let out = adb_shell(&["dumpsys", "telephony.registry"]).map_err(|e| format!("adb failed: {}", e))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let msg = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(format!("adb dumpsys failed: {}", msg));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
 async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hyper::Error> {
@@ -2186,7 +2404,7 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
             Ok(out) if out.status.success() => {
                 let contact_id = if !payload.contact_id.trim().is_empty() { payload.contact_id.trim().to_string() } else { payload.uid.trim().to_string() };
                 let recording = if !contact_id.is_empty() {
-                    start_call_recording(&state, &contact_id)
+                    start_call_recording(&state, &contact_id, &phone, "call")
                 } else {
                     serde_json::json!({ "status": "skipped_no_contact" })
                 };
@@ -2202,6 +2420,139 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
                 return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("adb failed: {}", e)));
             }
         }
+    }
+
+    // POST /api/adb/answer
+    if method == Method::POST && path == "/api/adb/answer" {
+        let _ = hyper::body::to_bytes(req.into_body()).await.unwrap_or_default();
+        let output = std::process::Command::new("adb")
+            .args(["shell", "input", "keyevent", "KEYCODE_CALL"])
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                // Answered call: no phone number known, save to vault attachments root.
+                let recording = start_call_recording(&state, "", "", "answer");
+                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": true, "recording": recording })));
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let msg = if !stderr.is_empty() { stderr } else { stdout };
+                return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("adb answer failed: {}", msg)));
+            }
+            Err(e) => {
+                return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("adb failed: {}", e)));
+            }
+        }
+    }
+
+    // POST /api/adb/smart-call  { "phone": "...", "contactId": "..." }
+    if method == Method::POST && path == "/api/adb/smart-call" {
+        let body_bytes = hyper::body::to_bytes(req.into_body()).await.unwrap_or_default();
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        #[derive(Deserialize)]
+        struct SmartCallRequest {
+            phone: String,
+            #[serde(default, rename = "contactId")]
+            contact_id: String,
+        }
+        let payload: SmartCallRequest = match serde_json::from_str(&body_str) {
+            Ok(v) => v,
+            Err(_) => return Ok(text_response(StatusCode::BAD_REQUEST, "bad json")),
+        };
+
+        let raw = payload.phone.trim();
+        let mut phone = String::with_capacity(raw.len());
+        for (i, ch) in raw.chars().enumerate() {
+            if ch == '+' && i == 0 { phone.push(ch); }
+            else if ch.is_ascii_digit() { phone.push(ch); }
+        }
+        if phone.is_empty() || phone == "+" || !phone.chars().skip(if phone.starts_with('+') { 1 } else { 0 }).all(|c| c.is_ascii_digit()) {
+            return Ok(text_response(StatusCode::BAD_REQUEST, "invalid phone number"));
+        }
+        let contact_id = payload.contact_id.trim().to_string();
+
+        let dumpsys = match dumpsys_telephony_registry() {
+            Ok(v) => v,
+            Err(e) => return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &e)),
+        };
+        let call_state = parse_call_state(&dumpsys).unwrap_or(0);
+
+        let mut action = "call".to_string();
+        let mut rec_phone = phone.clone();
+        let mut rec_uid = contact_id.clone();
+        let mut incoming_number: Option<String> = None;
+        let mut adb_ok = true;
+        let mut adb_msg: Option<String> = None;
+
+        if call_state == 0 {
+            // Idle: place outgoing call to this person's number.
+            let tel = format!("tel:{}", phone);
+            let output = std::process::Command::new("adb")
+                .args(["shell", "am", "start", "-a", "android.intent.action.CALL", "-d", &tel])
+                .output();
+            match output {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let msg = if !stderr.is_empty() { stderr } else { stdout };
+                    adb_ok = false;
+                    adb_msg = Some(format!("adb call failed: {}", msg));
+                }
+                Err(e) => { adb_ok = false; adb_msg = Some(format!("adb failed: {}", e)); }
+            }
+            action = "call".to_string();
+            rec_phone = phone.clone();
+            rec_uid = contact_id.clone();
+        } else if call_state == 1 {
+            // Ringing: answer incoming call.
+            let incoming = parse_incoming_number(&dumpsys);
+            let output = std::process::Command::new("adb")
+                .args(["shell", "input", "keyevent", "KEYCODE_CALL"])
+                .output();
+            match output {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let msg = if !stderr.is_empty() { stderr } else { stdout };
+                    adb_ok = false;
+                    adb_msg = Some(format!("adb answer failed: {}", msg));
+                }
+                Err(e) => { adb_ok = false; adb_msg = Some(format!("adb failed: {}", e)); }
+            }
+            action = "answer".to_string();
+            rec_phone = incoming.clone().unwrap_or_default();
+            rec_uid = "".to_string(); // incoming answered -> attachments root
+            incoming_number = incoming;
+        } else {
+            // Offhook: do nothing to adb call, start new recording for selected person.
+            action = "call".to_string();
+            rec_phone = phone.clone();
+            rec_uid = contact_id.clone();
+        }
+
+        if !adb_ok {
+            return Ok(json_response(StatusCode::OK, &serde_json::json!({
+                "ok": false,
+                "action": action,
+                "callState": call_state,
+                "phone": phone,
+                "incomingNumber": incoming_number,
+                "error": adb_msg,
+            })));
+        }
+
+        let recording = start_call_recording(&state, &rec_uid, &rec_phone, &action);
+        return Ok(json_response(StatusCode::OK, &serde_json::json!({
+            "ok": true,
+            "action": action,
+            "callState": call_state,
+            "phone": phone,
+            "incomingNumber": incoming_number,
+            "recording": recording,
+        })));
     }
 
     // POST /api/adb/end-call
@@ -2592,21 +2943,24 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
         return Ok(json_response(StatusCode::OK, &updated));
     }
 
-    // ---- Attachments / note (convention: <root>/attachments/<uid>/) ----
+    // ---- Attachments / log (convention: <root>/attachments/<uid>/log.md, fallback read note.md) ----
     if path.starts_with("/api/contacts/") {
         let rest = &path["/api/contacts/".len()..];
-        // GET/PUT /api/contacts/:id/note
-        if rest.ends_with("/note") && rest.len() > "/note".len() {
-            let id = urldecode(rest[..rest.len() - "/note".len()].trim_end_matches('/'));
+        // GET/PUT /api/contacts/:id/log
+        if rest.ends_with("/log") && rest.len() > "/log".len() {
+            let id = urldecode(rest[..rest.len() - "/log".len()].trim_end_matches('/'));
             let (root, contact_uid) = {
                 let st = state.lock().unwrap();
                 let Some(c) = st.db.get(&id) else { return Ok(not_found()); };
                 (st.root.clone(), c.uid.clone())
             };
+            let dir = person_attachments_dir(&root, &contact_uid);
+            let log_path = dir.join("log.md");
+            let legacy_note_path = dir.join("note.md");
             if method == Method::GET {
-                let note_path = person_attachments_dir(&root, &contact_uid).join("note.md");
-                if note_path.is_file() {
-                    let content = std::fs::read_to_string(&note_path).unwrap_or_default();
+                let read_path = if log_path.is_file() { &log_path } else { &legacy_note_path };
+                if read_path.is_file() {
+                    let content = std::fs::read_to_string(read_path).unwrap_or_default();
                     return Ok(json_response(StatusCode::OK, &serde_json::json!({ "exists": true, "content": content })));
                 }
                 return Ok(json_response(StatusCode::OK, &serde_json::json!({ "exists": false, "content": "" })));
@@ -2614,20 +2968,18 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
             if method == Method::PUT {
                 let body_bytes = hyper::body::to_bytes(req.into_body()).await.unwrap_or_default();
                 #[derive(Deserialize)]
-                struct NoteBody { content: String }
-                let body: NoteBody = match serde_json::from_slice(&body_bytes) {
+                struct LogBody { content: String }
+                let body: LogBody = match serde_json::from_slice(&body_bytes) {
                     Ok(b) => b,
                     Err(_) => return Ok(text_response(StatusCode::BAD_REQUEST, "bad json")),
                 };
-                let dir = person_attachments_dir(&root, &contact_uid);
                 if let Err(e) = std::fs::create_dir_all(&dir) {
                     return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("write error: {}", e)));
                 }
-                let note_path = dir.join("note.md");
-                if let Err(e) = std::fs::write(&note_path, body.content.as_bytes()) {
+                if let Err(e) = std::fs::write(&log_path, body.content.as_bytes()) {
                     return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("write error: {}", e)));
                 }
-                let size = std::fs::metadata(&note_path).map(|m| m.len()).unwrap_or(0);
+                let size = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
                 return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": true, "size": size })));
             }
         }
@@ -2832,7 +3184,80 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
         return Ok(json_response(StatusCode::OK, &updated));
     }
 
+    // Static frontend (bundled dist)
+    if method == Method::GET || method == Method::HEAD {
+        if !path.starts_with("/api/") {
+            let dist_dir = state.lock().unwrap().dist_dir.clone();
+            if let Some(dist) = dist_dir {
+                if let Some(resp) = serve_dist_file(&dist, &path, method == Method::HEAD) {
+                    return Ok(resp);
+                }
+            }
+        }
+    }
+
     Ok(not_found())
+}
+
+fn static_content_type(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase().as_str() {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" | "map" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+fn serve_dist_file(dist: &Path, req_path: &str, head: bool) -> Option<Response<Body>> {
+    let decoded = urldecode(req_path);
+    let clean = decoded.trim_start_matches('/');
+    let rel = if clean.is_empty() { "index.html".to_string() } else { clean.to_string() };
+    // prevent traversal
+    if rel.contains("..") || rel.contains('\\') || rel.contains('\0') {
+        return Some(text_response(StatusCode::BAD_REQUEST, "bad path"));
+    }
+    let mut target = dist.join(&rel);
+    let dist_canon = std::fs::canonicalize(dist).ok()?;
+    let target_canon = std::fs::canonicalize(&target).ok();
+    let mut use_index = false;
+    match target_canon {
+        Some(p) if p.starts_with(&dist_canon) && p.is_file() => { target = p; }
+        _ => {
+            // SPA fallback for non-asset routes
+            let looks_like_asset = rel.contains('.') ;
+            if looks_like_asset {
+                return Some(text_response(StatusCode::NOT_FOUND, "not found"));
+            }
+            target = dist_canon.join("index.html");
+            use_index = true;
+        }
+    }
+    if use_index && !target.is_file() { return None; }
+    let bytes = std::fs::read(&target).ok()?;
+    let ct = static_content_type(&target);
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", ct)
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Access-Control-Allow-Origin", "*");
+    if ct.starts_with("text/html") {
+        builder = builder.header("Cache-Control", "no-cache");
+    } else {
+        builder = builder.header("Cache-Control", "public, max-age=3600");
+    }
+    let body = if head { Body::empty() } else { Body::from(bytes) };
+    Some(builder.body(body).unwrap())
 }
 
 fn urldecode(s: &str) -> String {
@@ -3234,7 +3659,7 @@ mod attachment_tests {
         assert!(safe_attachment_name("a/b").is_err());
         assert!(safe_attachment_name("a\\b").is_err());
         assert!(safe_attachment_name("a\0b").is_err());
-        assert_eq!(safe_attachment_name(" note.md ").unwrap(), "note.md");
+        assert_eq!(safe_attachment_name(" log.md ").unwrap(), "log.md");
         assert_eq!(safe_attachment_name("lab result.pdf").unwrap(), "lab result.pdf");
     }
 
@@ -3269,19 +3694,21 @@ mod attachment_tests {
     }
 
     #[test]
-    fn list_includes_note_and_files() {
+    fn list_includes_log_and_files() {
         let root = tmp("list");
         let uid = "u1";
         let dir = person_attachments_dir(&root, uid);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("note.md"), "# hi").unwrap();
+        std::fs::write(dir.join("note.md"), "# hi").unwrap(); // legacy fallback
         std::fs::write(dir.join("b.pdf"), "pdf").unwrap();
         std::fs::write(dir.join("a.png"), "png").unwrap();
         std::fs::create_dir_all(dir.join("nested")).unwrap();
         std::fs::write(dir.join(".hidden"), "x").unwrap();
 
         let v = attachment_list_for(&root, uid);
-        assert_eq!(v["note"]["exists"], true);
+        assert_eq!(v["log"]["exists"], true);
+        assert_eq!(v["log"]["name"], "note.md");
+        assert!(v.get("note").is_none());
         let files = v["files"].as_array().unwrap();
         assert_eq!(files.len(), 2);
         assert_eq!(files[0]["name"], "a.png");
