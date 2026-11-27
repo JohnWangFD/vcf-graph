@@ -23,24 +23,6 @@ export default function App () {
   const [hover, setHover] = useState(null) // { data, pos }
   const [hoverXY, setHoverXY] = useState(null) // clamped position for the hover card
   const hoverCardRef = useRef(null)
-  const [theme, setTheme] = useState(() =>
-    window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
-  )
-
-  useEffect(() => {
-    const mq = window.matchMedia('(prefers-color-scheme: dark)')
-    const handler = (e) => setTheme(e.matches ? 'dark' : 'light')
-    if (mq.addEventListener) mq.addEventListener('change', handler)
-    else mq.addListener(handler)
-    return () => {
-      if (mq.removeEventListener) mq.removeEventListener('change', handler)
-      else mq.removeListener(handler)
-    }
-  }, [])
-
-  useEffect(() => {
-    document.documentElement.setAttribute('data-theme', theme)
-  }, [theme])
 
   // Keep the hover card inside the graph panel: flip left/up when it would
   // overflow, then clamp. Runs before paint so the card never visibly jumps.
@@ -323,7 +305,6 @@ export default function App () {
           onSelect={onNodeSelect}
           focus={focus}
           actionsRef={actionsRef}
-          theme={theme}
           positions={positions}
           onHover={(data, pos) => setHover(data && pos ? { data, pos } : null)}
         />

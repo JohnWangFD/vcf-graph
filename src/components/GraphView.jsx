@@ -144,7 +144,7 @@ function createProgram(gl, vs, fs) {
 
 export default function GraphView({
   elements, nodes, edges, positions, filters, search, selected,
-  onSelect, focus, actionsRef, onHover, theme = 'dark'
+  onSelect, focus, actionsRef, onHover
 }) {
   const wrapRef = useRef(null)
   const canvasRef = useRef(null)
@@ -335,8 +335,7 @@ export default function GraphView({
     function draw() {
       rafRef.current = 0
       resize()
-      const dark = theme === 'dark'
-      gl.clearColor(dark?0.055:0.96, dark?0.078:0.97, dark?0.106:0.98, 1)
+      gl.clearColor(0.96, 0.97, 0.98, 1)
       gl.clear(gl.COLOR_BUFFER_BIT)
       gl.enable(gl.BLEND)
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
@@ -389,10 +388,10 @@ export default function GraphView({
         if (q) {
           const hay = (attr.kind==='person' ? `${attr.label||''} ${attr.org||''} ${attr.title||''} ${attr.nickname||''} ${(attr.categories||[]).join(' ')}` : `${attr.name||attr.label||''} ${id}`).toLowerCase()
           matchSearch = hay.includes(q)
-          if (!matchSearch && focusId && !focusNeighbors.has(id)) { color = hexToRgba(dark?'#2a3442':'#d7dee7',0.8); labelVisible=false }
-          if (!matchSearch && !focusId) { color = hexToRgba(dark?'#2a3442':'#d7dee7',0.8); labelVisible=false }
+          if (!matchSearch && focusId && !focusNeighbors.has(id)) { color = hexToRgba('#d7dee7',0.8); labelVisible=false }
+          if (!matchSearch && !focusId) { color = hexToRgba('#d7dee7',0.8); labelVisible=false }
         } else if (focusId && !focusNeighbors.has(id)) {
-          color = hexToRgba(dark?'#2a3442':'#d7dee7',0.8); labelVisible=false
+          color = hexToRgba('#d7dee7',0.8); labelVisible=false
         }
         if (cam.ratio > 6.0 && attr.kind==='person' && !matchSearch && !(focusId && focusNeighbors.has(id))) continue
         if (cam.ratio > 1.4) labelVisible = false
@@ -471,7 +470,7 @@ export default function GraphView({
       // Effective fill for a category, mirroring the node-pass overrides so the
       // ink colour always matches what is actually painted.
       const catFill = (id, attr) => {
-        const dim = theme === 'dark' ? '#2a3442' : '#d7dee7'
+        const dim = '#d7dee7'
         if (q) {
           const hay = `${attr.name || attr.label || ''} ${id}`.toLowerCase()
           if (!hay.includes(q)) return dim
@@ -673,7 +672,7 @@ export default function GraphView({
       if (actionsRef) actionsRef.current = null
       glRef.current = null
     }
-  }, [theme, elements, nodes, edges]) // eslint-disable-line
+  }, [elements, nodes, edges]) // eslint-disable-line
 
   // positions update
   useEffect(() => {
