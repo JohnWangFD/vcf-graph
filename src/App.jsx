@@ -193,6 +193,29 @@ export default function App () {
     return saved
   }, [])
 
+  const onContactUpdated = useCallback((saved, originalId) => {
+    if (!saved) return
+    const oldId = originalId || saved?.uid || saved?.id
+    const newId = saved?.uid || saved?.id
+    if (newId && oldId && newId !== oldId) {
+      setContacts(prev => prev.map(c => (c.uid === oldId || c.id === oldId) ? { ...c, ...saved } : c))
+      setPositions(prev => {
+        if (!prev || prev[oldId] === undefined) return prev
+        const next = { ...prev }
+        next[newId] = prev[oldId]
+        delete next[oldId]
+        return next
+      })
+      setSelected(s => {
+        if (!s || (s.personId !== oldId && s.id !== 'p:' + oldId)) return s
+        return { ...s, personId: newId, id: 'p:' + newId }
+      })
+    } else {
+      setContacts(prev => prev.map(c => (c.uid === saved.uid || c.id === saved.id) ? { ...c, ...saved } : c))
+    }
+    setError(null)
+  }, [])
+
   // Adds a UID to a vCard that has none. The backend writes only the UID line,
   // so the contact's identity (and layout key) changes from filename to UUID.
   const onCreateUid = useCallback(async (contactId) => {
@@ -368,6 +391,7 @@ export default function App () {
           onSave={onSaveContact}
           onSavePhoto={onSavePhoto}
           onCreateUid={onCreateUid}
+          onContactUpdated={onContactUpdated}
           saving={saving}
           callSessionActive={callSessionActive}
           onCallSessionChange={setCallSessionActive}

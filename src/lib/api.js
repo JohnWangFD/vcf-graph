@@ -182,6 +182,16 @@ export async function deletePhoto(id) {
   return r.json()
 }
 
+export async function moveContact(id, dir) {
+  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/move`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ dir })
+  })
+  if (!r.ok) throw new Error(await r.text() || ('HTTP ' + r.status))
+  return r.json()
+}
+
 export async function searchContacts(q) {
   const r = await fetch(`${BASE}/api/search?q=${encodeURIComponent(q)}`)
   if (!r.ok) throw new Error('HTTP ' + r.status)

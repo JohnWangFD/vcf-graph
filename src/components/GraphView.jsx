@@ -581,6 +581,13 @@ export default function GraphView({
       if (node) { dragRef.current = { node, mx, my, moved:false }; }
       else { dragRef.current = { pan:true, mx, my, camX:cam.x, camY:cam.y } }
     }
+    function isUiOverlayTarget(e) {
+      const t = e.target
+      return !!(t && t.closest && t.closest('.sidebar, .detail, .hover-card, .modal, .topbar'))
+    }
+    function isInCanvas(e, rect) {
+      return e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom
+    }
     function onMouseMove(e){
       const rect=canvas.getBoundingClientRect()
       const mx=(e.clientX-rect.left)*(canvas.width/rect.width)
@@ -598,6 +605,10 @@ export default function GraphView({
           return
         }
       }
+      if (isUiOverlayTarget(e) || !isInCanvas(e, rect)) {
+        if (state.hovered) { state.hovered = null; computeState(); schedule(); onHoverRef.current?.(null, null) }
+        return
+      }
       const node = pickNode(mx,my)
       if (node !== state.hovered) {
         state.hovered = node; computeState(); schedule()
@@ -610,6 +621,7 @@ export default function GraphView({
     }
     function onMouseUp(e){
       const dr = dragRef.current
+      if (isUiOverlayTarget(e)) { dragRef.current = null; return }
       if (dr && dr.node && !dr.moved) {
         const node = dr.node
         const attr = g.nodes.get(node)

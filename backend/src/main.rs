@@ -2003,19 +2003,30 @@ fn folder_listing(start: &Path, root: &Path) -> serde_json::Value {
         }
     }
 
-    let mut children: Vec<FolderEntry> = counts
-        .iter()
-        .filter(|(p, n)| p.starts_with(&root) && p.as_path() != root.as_path() && **n > 0)
-        .map(|(p, n)| FolderEntry {
-            path: p.to_string_lossy().into_owned(),
-            label: label_of(p),
-            depth: p.strip_prefix(&root).map(|r| r.components().count()).unwrap_or(0),
-            contacts: Some(*n),
+    let mut seen: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    for entry in WalkDir::new(&start).into_iter().filter_map(|e| e.ok()) {
+        let p = entry.path();
+        if !p.is_dir() { continue; }
+        let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if canon == start { continue; }
+        if !seen.insert(canon.clone()) { continue; }
+        let contacts = counts.get(&canon).copied();
+        let depth = canon.strip_prefix(&start).map(|r| r.components().count()).unwrap_or(0);
+        entries.push(FolderEntry {
+            path: canon.to_string_lossy().into_owned(),
+            label: label_of(&canon),
+            depth,
+            contacts,
             kind: "child".into(),
-        })
-        .collect();
-    children.sort_by(|a, b| a.path.cmp(&b.path));
-    entries.extend(children);
+        });
+    }
+
+    entries[1..].sort_by(|a, b| {
+        let ak = (a.kind != "start", a.kind != "parent", a.path.as_str());
+        let bk = (b.kind != "start", b.kind != "parent", b.path.as_str());
+        ak.cmp(&bk)
+    });
+    entries.dedup_by(|a, b| a.path == b.path);
 
     serde_json::json!({
         "start": start.to_string_lossy(),
@@ -2975,12 +2986,13 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
         let q_raw = query.as_deref().unwrap_or("");
         let q_raw = q_raw.strip_prefix("q=").unwrap_or(q_raw);
         let q = q_raw.to_lowercase();
+        let q_terms: Vec<String> = q.split_whitespace().filter(|t| !t.is_empty()).map(|t| t.to_string()).collect();
         let norm_phone = |s: &str| s.chars().filter(|c| c.is_ascii_digit() || *c == '+').collect::<String>();
         let q_phone = norm_phone(&q);
         let st = state.lock().unwrap();
         let results: Vec<&Contact> = st.db.values().filter(|c| {
             if q.is_empty() { return true; }
-            c.name.to_lowercase().contains(&q)
+            let base_match = c.name.to_lowercase().contains(&q)
                 || c.nickname.to_lowercase().contains(&q)
                 || c.uid.to_lowercase().contains(&q)
                 || c.id.to_lowercase().contains(&q)
@@ -2994,7 +3006,21 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
                 || c.note.to_lowercase().contains(&q)
                 || c.title.to_lowercase().contains(&q)
                 || c.org.to_lowercase().contains(&q)
-                || c.categories.iter().any(|cat| cat.to_lowercase().contains(&q))
+                || c.categories.iter().any(|cat| cat.to_lowercase().contains(&q));
+            if base_match { return true; }
+            // Combined phonetic name search: terms across X-PHONETIC-LAST-NAME + X-PHONETIC-FIRST-NAME, either order
+            let mut p_last = String::new();
+            let mut p_first = String::new();
+            for f in &c.private_fields {
+                let k = f.key.to_uppercase();
+                if k == "X-PHONETIC-LAST-NAME" { p_last = f.value.to_lowercase(); }
+                if k == "X-PHONETIC-FIRST-NAME" { p_first = f.value.to_lowercase(); }
+            }
+            if !p_last.is_empty() || !p_first.is_empty() {
+                let phonetic_hay = format!("{} {} {} {}", p_last, p_first, p_first, p_last);
+                if !q_terms.is_empty() && q_terms.iter().all(|t| phonetic_hay.contains(t)) { return true; }
+            }
+            false
         }).collect();
         return Ok(json_response(StatusCode::OK, &results));
     }
@@ -3160,6 +3186,62 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
     // ---- Attachments / log (convention: <root>/attachments/<uid>/log.md, fallback read note.md) ----
     if path.starts_with("/api/contacts/") {
         let rest = &path["/api/contacts/".len()..];
+        // POST /api/contacts/:id/move  { "dir": "/abs/path" }
+        if method == Method::POST && rest.ends_with("/move") && rest.len() > "/move".len() {
+            let id = urldecode(rest[..rest.len() - "/move".len()].trim_end_matches('/'));
+            let body_bytes = hyper::body::to_bytes(req.into_body()).await.unwrap_or_default();
+            #[derive(Deserialize)]
+            struct MoveBody { dir: String }
+            let body: MoveBody = match serde_json::from_slice(&body_bytes) {
+                Ok(b) => b,
+                Err(_) => return Ok(text_response(StatusCode::BAD_REQUEST, "bad json")),
+            };
+            let target_dir_raw = body.dir.trim();
+            if target_dir_raw.is_empty() { return Ok(text_response(StatusCode::BAD_REQUEST, "dir required")); }
+            let target_dir = std::fs::canonicalize(PathBuf::from(target_dir_raw))
+                .unwrap_or_else(|_| PathBuf::from(target_dir_raw));
+
+            let (start, existing) = {
+                let st = state.lock().unwrap();
+                let Some(c) = st.db.get(&id) else { return Ok(not_found()); };
+                (st.start.clone(), c.clone())
+            };
+            let start_canon = std::fs::canonicalize(&start).unwrap_or_else(|_| start.clone());
+            if !target_dir.starts_with(&start_canon) {
+                return Ok(text_response(StatusCode::FORBIDDEN, "target folder outside vault"));
+            }
+            let attachments_root = start_canon.join("attachments");
+            if target_dir == attachments_root || target_dir.starts_with(attachments_root.join("")) {
+                return Ok(text_response(StatusCode::BAD_REQUEST, "cannot move VCF into attachments folder"));
+            }
+            if !target_dir.is_dir() {
+                return Ok(text_response(StatusCode::BAD_REQUEST, "target is not a directory"));
+            }
+
+            let old_path = PathBuf::from(&existing.file_path);
+            let file_name = old_path.file_name().map(|n| n.to_os_string()).unwrap_or_else(|| std::ffi::OsString::from(format!("{}.vcf", existing.uid)));
+            let new_path = target_dir.join(&file_name);
+            if new_path == old_path {
+                return Ok(json_response(StatusCode::OK, &existing));
+            }
+            if new_path.exists() {
+                return Ok(text_response(StatusCode::CONFLICT, "target vcf file already exists"));
+            }
+
+            if let Err(e) = std::fs::rename(&old_path, &new_path) {
+                return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("move failed: {}", e)));
+            }
+
+            let Some(updated) = parse_vcard(&new_path) else {
+                let _ = std::fs::rename(&new_path, &old_path);
+                return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, "reparse error after move"));
+            };
+            let mut st = state.lock().unwrap();
+            st.db.remove(&id);
+            st.db.insert(updated.uid.clone(), updated.clone());
+            return Ok(json_response(StatusCode::OK, &updated));
+        }
+
         // GET/PUT /api/contacts/:id/log
         if rest.ends_with("/log") && rest.len() > "/log".len() {
             let id = urldecode(rest[..rest.len() - "/log".len()].trim_end_matches('/'));
@@ -3786,7 +3868,7 @@ mod folder_tests {
     }
 
     #[test]
-    fn counts_cards_recursively_and_skips_empty_dirs() {
+    fn counts_cards_recursively_and_lists_empty_dirs() {
         let base = tmp("counts");
         let root = base.join("vault");
         for d in ["", "group", "group/backup", "empty"] {
@@ -3805,7 +3887,7 @@ mod folder_tests {
         assert_eq!(find("")["contacts"], 3);
         assert_eq!(find("group")["contacts"], 2);
         assert_eq!(find("group/backup")["contacts"], 1);
-        assert!(entries.iter().all(|e| e["label"] != "empty"));
+        assert!(entries.iter().any(|e| e["label"] == "empty"));
     }
 
     #[test]
@@ -3820,7 +3902,7 @@ mod folder_tests {
     }
 
     #[test]
-    fn listing_a_subfolder_only_lists_its_own_children() {
+    fn listing_lists_all_subfolders_under_start() {
         let base = tmp("subtree");
         let vault = base.join("vault");
         let group = vault.join("group");
@@ -3833,11 +3915,8 @@ mod folder_tests {
         let entries = listing["entries"].as_array().unwrap();
         assert_eq!(entries[0]["contacts"], 1, "the subfolder's own count must not include the start walk twice");
         assert!(entries.iter().any(|e| e["kind"] == "start" && e["contacts"] == 2));
-        assert!(!entries.iter().any(|e| e["label"] == "other"));
-        assert!(entries.iter().all(|e| {
-            e["kind"] != "child"
-                || e["path"].as_str().unwrap().starts_with(group.to_str().unwrap())
-        }));
+        assert!(entries.iter().any(|e| e["label"] == "other"));
+        assert!(entries.iter().any(|e| e["label"] == "group"));
     }
 
     #[test]

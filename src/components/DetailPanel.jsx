@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import QRCode from 'react-qr-code'
-import { fetchAttachments, fetchContact, fetchLog, openAttachmentFolder, saveLog, attachmentUrl, smartCall, endCall, sendSms } from '../lib/api.js'
+import { fetchAttachments, fetchContact, fetchFolders, fetchLog, moveContact, openAttachmentFolder, saveLog, attachmentUrl, smartCall, endCall, sendSms } from '../lib/api.js'
 import { appendToLog, splitTodoNote } from '../lib/todoNote.js'
 import { fileToSquareJpeg } from '../lib/image.js'
 import { contactToVcardQr } from '../lib/vcard.js'
@@ -80,7 +80,7 @@ async function copyToClipboard (text) {
   }
 }
 
-export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, onSave, onSavePhoto, onCreateUid, saving, callSessionActive, onCallSessionChange }) {
+export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, onSave, onSavePhoto, onCreateUid, onContactUpdated, saving, callSessionActive, onCallSessionChange }) {
   const [draft, setDraft] = useState(null)
   const [editing, setEditing] = useState(false)
   const [showPrivate, setShowPrivate] = useState(false)
@@ -91,7 +91,11 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
   const [uidCopied, setUidCopied] = useState(false)
   const [uidBusy, setUidBusy] = useState(false)
   const [uidError, setUidError] = useState('')
-  const [vcardCopied, setVcardCopied] = useState(false)
+  const [vcfMoveOpen, setVcfMoveOpen] = useState(false)
+  const [vcfMoveBusy, setVcfMoveBusy] = useState(false)
+  const [vcfMoveError, setVcfMoveError] = useState('')
+  const [vcfFolders, setVcfFolders] = useState(null)
+  const [vcfMoveDir, setVcfMoveDir] = useState('')
   const [photoBusy, setPhotoBusy] = useState(false)
   const [photoError, setPhotoError] = useState('')
   const [attachments, setAttachments] = useState(null)
@@ -110,7 +114,6 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
   const [smsBusy, setSmsBusy] = useState('')
   const [smsMsg, setSmsMsg] = useState(null)
   const uidTimer = useRef(null)
-  const vcardTimer = useRef(null)
   const photoInputRef = useRef(null)
   const lastPersonRef = useRef(null)
 
@@ -175,7 +178,9 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
   useEffect(() => {
     setUidCopied(false)
     setUidError('')
-    setVcardCopied(false)
+    setVcfMoveOpen(false)
+    setVcfMoveBusy(false)
+    setVcfMoveError('')
     setPhotoError('')
     setPhotoBusy(false)
     setShowPrivate(false)
@@ -192,7 +197,6 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
 
   useEffect(() => () => {
     if (uidTimer.current) clearTimeout(uidTimer.current)
-    if (vcardTimer.current) clearTimeout(vcardTimer.current)
   }, [])
 
   // Picks a file, converts it to 400x400 JPEG locally, then saves just the
@@ -242,21 +246,44 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
       setUidBusy(false)
     }
     if (!uid) { setUidError('Could not create UID'); return }
-    const ok = await copyToClipboard(uid.slice(-12))
+    const ok = await copyToClipboard(uid.slice(0, 8))
     if (!ok) { setUidError('Copy failed'); return }
     setUidCopied(true)
     if (uidTimer.current) clearTimeout(uidTimer.current)
     uidTimer.current = setTimeout(() => setUidCopied(false), 1600)
   }
 
-  const handleVcardClick = async () => {
-    const p = draft?.file_path
-    if (!p) return
-    const ok = await copyToClipboard(p)
-    if (!ok) return
-    setVcardCopied(true)
-    if (vcardTimer.current) clearTimeout(vcardTimer.current)
-    vcardTimer.current = setTimeout(() => setVcardCopied(false), 1600)
+  const openVcfMove = async () => {
+    if (!draft?.uid || !draft?.file_path) return
+    setVcfMoveError('')
+    setVcfMoveBusy(true)
+    try {
+      const data = await fetchFolders()
+      setVcfFolders(data)
+      const currentDir = draft.file_path.split('/').slice(0, -1).join('/') || data?.root || ''
+      setVcfMoveDir(currentDir)
+      setVcfMoveOpen(true)
+    } catch (e) {
+      setVcfMoveError(e.message || 'Failed to load folders')
+    } finally {
+      setVcfMoveBusy(false)
+    }
+  }
+
+  const submitVcfMove = async () => {
+    if (!draft?.uid || !vcfMoveDir) return
+    setVcfMoveBusy(true)
+    setVcfMoveError('')
+    try {
+      const saved = await moveContact(draft.uid, vcfMoveDir)
+      setDraft(prev => ({ ...(prev || {}), ...saved, categories: [...(saved.categories || [])], private_fields: normalizePrivateFields(saved.private_fields ?? prev?.private_fields) }))
+      onContactUpdated?.(saved, selected?.personId)
+      setVcfMoveOpen(false)
+    } catch (e) {
+      setVcfMoveError(e.message || 'Move failed')
+    } finally {
+      setVcfMoveBusy(false)
+    }
   }
 
   const openLog = async () => {
@@ -649,9 +676,9 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
           <button
             className={'uid-box' + (uidCopied ? ' copied' : '')}
             onClick={handleUidClick}
-            title={`${draft.uid}\nClick to copy the last 12 characters`}
+            title={`${draft.uid}\nClick to copy the first 8 characters`}
           >
-            <span className="uid-text"><span className="uid-ellipsis">…</span>{draft.uid.slice(-12)}</span>
+            <span className="uid-text">{draft.uid.slice(0, 8)}<span className="uid-ellipsis">…</span></span>
             <span className="uid-icon">{uidCopied ? '✓' : '⧉'}</span>
           </button>
         ) : (
@@ -669,18 +696,43 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
         {uidError && <span className="uid-note error">{uidError}</span>}
         {draft.file_path && (
           <button
-            className={'uid-box vcard-box' + (vcardCopied ? ' copied' : '')}
-            onClick={handleVcardClick}
-            title={`${draft.file_path}\nClick to copy VCF path`}
+            className="uid-box vcard-box"
+            onClick={openVcfMove}
+            disabled={vcfMoveBusy}
+            title={`${draft.file_path}\nClick to move VCF to another folder`}
           >
-            <span className="vcard-path">vcf</span>
-            <span className="uid-icon">{vcardCopied ? '✓' : '⧉'}</span>
+            <span className="vcard-path">{vcfMoveBusy ? '…' : 'Move vcf'}</span>
+            <span className="uid-icon">↗</span>
           </button>
         )}
         {!editing && (
           <button className="btn sm primary" onClick={() => setEditing(true)}>Edit</button>
         )}
       </div>
+
+      {vcfMoveOpen && (
+        <div className="kv" style={{ marginBottom: 12 }}>
+          <h4>Move VCF</h4>
+          <div className="hint" style={{ marginBottom: 6, wordBreak: 'break-all' }}>{draft.file_path}</div>
+          <select className="edit-input" value={vcfMoveDir} onChange={e => setVcfMoveDir(e.target.value)}>
+            {(() => {
+              const start = vcfFolders?.start || ''
+              const attRoot = start ? `${start.replace(/\/+$/, '')}/attachments` : ''
+              const entries = (vcfFolders?.entries || []).filter(e => !attRoot || (e.path !== attRoot && !e.path.startsWith(attRoot + '/')))
+              return entries.map(e => (
+                <option key={e.path} value={e.path}>
+                  {e.kind === 'root' ? e.path : `${'\u00a0'.repeat((e.depth || 0) * 2)}${e.label}`}
+                </option>
+              ))
+            })()}
+          </select>
+          {vcfMoveError && <div className="photo-error" style={{ marginTop: 6 }}>{vcfMoveError}</div>}
+          <div className="btn-row" style={{ marginTop: 8 }}>
+            <button className="btn sm primary" onClick={submitVcfMove} disabled={vcfMoveBusy || !vcfMoveDir}>{vcfMoveBusy ? 'Moving…' : 'Move'}</button>
+            <button className="btn sm" onClick={() => { setVcfMoveOpen(false); setVcfMoveError('') }} disabled={vcfMoveBusy}>Cancel</button>
+          </div>
+        </div>
+      )}
 
       {photoError && <div className="photo-error">{photoError}</div>}
 

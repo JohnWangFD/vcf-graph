@@ -1,6 +1,5 @@
 import { useMemo, useRef, useState } from 'react'
 import CategoryPicker from './CategoryPicker.jsx'
-import { answerCall, endCall } from '../lib/api.js'
 import { upcomingEvents } from '../lib/dates.js'
 import { extractUpcomingTodos } from '../lib/todoNote.js'
 
@@ -9,7 +8,6 @@ export default function Sidebar ({
   onToggleCategory, onDisableAllCategories, onEnableAllCategories, onCollapseChange, onRequireAllCategoriesVisibleChange,
   search, onSearchChange,
   onRelayout, onFit, onReload, onCreateContact, folders, onSelectFolder, hasData, error, loading,
-  callSessionActive, onCallSessionChange,
   contacts, onSelectPerson
 }) {
   const inputRef = useRef(null)
@@ -19,14 +17,12 @@ export default function Sidebar ({
   const [newCats, setNewCats] = useState([])
   const [creating, setCreating] = useState(false)
   const [folderFilter, setFolderFilter] = useState('')
-  const [answerBusy, setAnswerBusy] = useState(false)
-  const [endBusy, setEndBusy] = useState(false)
-  const [phoneMsg, setPhoneMsg] = useState(null)
   const upcoming = useMemo(() => upcomingEvents(contacts || []), [contacts])
   const upcomingTodos = useMemo(() => extractUpcomingTodos(contacts || []), [contacts])
   const searchResults = useMemo(() => {
     const q = search.trim().toLowerCase()
     const qPhone = (search || '').replace(/[^\d+]/g, '')
+    const qTerms = q.split(/\s+/).filter(Boolean)
     if (!q) return []
     const match = (c) => {
       const hay = [
@@ -40,62 +36,18 @@ export default function Sidebar ({
       ].filter(Boolean).join(' ').toLowerCase()
       if (hay.includes(q)) return true
       if (qPhone) return (c.phones || []).some(p => (p.value || '').replace(/[^\d+]/g, '').includes(qPhone))
+      // Combined phonetic name search: match terms across X-PHONETIC-LAST-NAME + X-PHONETIC-FIRST-NAME in either order
+      const pf = c.private_fields || []
+      const pLast = (pf.find(f => String(f.key || '').toUpperCase() === 'X-PHONETIC-LAST-NAME')?.value || '').toLowerCase()
+      const pFirst = (pf.find(f => String(f.key || '').toUpperCase() === 'X-PHONETIC-FIRST-NAME')?.value || '').toLowerCase()
+      if (pLast || pFirst) {
+        const phoneticHay = `${pLast} ${pFirst} ${pFirst} ${pLast}`.trim()
+        if (qTerms.length > 0 && qTerms.every(t => phoneticHay.includes(t))) return true
+      }
       return false
     }
     return (contacts || []).filter(match).slice(0, 8)
   }, [contacts, search])
-
-  const handleAnswerCall = async () => {
-    if (answerBusy || callSessionActive) return
-    setAnswerBusy(true)
-    setPhoneMsg(null)
-    try {
-      const res = await answerCall()
-      const rec = res?.recording
-      const recFiles = Array.isArray(rec?.files) ? rec.files : (rec?.file ? [rec.file] : [])
-      let text = res?.ok ? 'Answered' : (res?.error || 'Answer failed')
-      if (rec?.status === 'started') {
-        text += ` · Recording: ${recFiles.join(', ')}`
-        onCallSessionChange?.(true)
-      } else if (rec?.status === 'failed') {
-        text += ` · Recording failed: ${rec.message || ''}`
-      } else if (recFiles.length) {
-        text += ` · ${recFiles.join(', ')}`
-      }
-      if (res?.ok) onCallSessionChange?.(true)
-      setPhoneMsg({ ok: !!res?.ok && rec?.status !== 'failed', text })
-    } catch (e) {
-      setPhoneMsg({ ok: false, text: e.message || 'Answer failed' })
-    } finally {
-      setAnswerBusy(false)
-    }
-  }
-
-  const handleEndCall = async () => {
-    if (endBusy) return
-    setEndBusy(true)
-    setPhoneMsg(null)
-    try {
-      const res = await endCall()
-      const rec = res?.recording
-      const recFiles = Array.isArray(rec?.files) ? rec.files : (rec?.file ? [rec.file] : [])
-      const parts = []
-      if (res?.ok) parts.push('Ended')
-      else parts.push(res?.error || 'End call failed')
-      if (rec?.status === 'saved') {
-        parts.push(`Saved: ${recFiles.join(', ')}`)
-        if (rec?.message) parts.push(rec.message)
-      } else if (rec?.status === 'failed') parts.push(`Recording failed: ${rec.message || ''}`)
-      else if (rec?.status === 'none') parts.push('No active recording')
-      setPhoneMsg({ ok: !!res?.ok && rec?.status !== 'failed', text: parts.join(' · ') })
-      onCallSessionChange?.(false)
-    } catch (e) {
-      setPhoneMsg({ ok: false, text: e.message || 'End call failed' })
-      onCallSessionChange?.(false)
-    } finally {
-      setEndBusy(false)
-    }
-  }
 
   const resetNew = () => {
     setNewOpen(false)
@@ -138,33 +90,6 @@ export default function Sidebar ({
 
       <section>
         <div className="section-head">
-          <h2>Phone</h2>
-          <div className="btn-row">
-            <button
-              className="btn sm phone-action call-action"
-              onClick={handleAnswerCall}
-              disabled={answerBusy || callSessionActive}
-              title="Answer incoming call via adb and start recording"
-              aria-label="Answer call"
-            >
-              {answerBusy ? '…' : '📞 Answer'}
-            </button>
-            <button
-              className="btn sm phone-action end-action"
-              onClick={handleEndCall}
-              disabled={endBusy || !callSessionActive}
-              title="End call via adb and stop recording"
-              aria-label="End call"
-            >
-              {endBusy ? '…' : '⏹ End'}
-            </button>
-          </div>
-        </div>
-        {phoneMsg && <p className={"hint " + (phoneMsg.ok ? 'ok' : 'err')}>{phoneMsg.text}</p>}
-      </section>
-
-      <section>
-        <div className="section-head">
           <h2>Folder</h2>
           <div className="btn-row">
             <button className="btn sm" onClick={onReload} disabled={loading}>{loading ? 'Loading…' : 'Reload'}</button>
@@ -186,9 +111,12 @@ export default function Sidebar ({
           onChange={e => onSelectFolder(e.target.value)}
         >
           {!folders && <option value="">Loading…</option>}
-          {folders && folders.entries
-            .filter(e => e.kind === 'root' || e.path.toLowerCase().includes(folderFilter.toLowerCase()))
-            .map(e => (
+          {folders && (() => {
+            const attRoot = folders.start ? `${folders.start.replace(/\/+$/, '')}/attachments` : ''
+            return folders.entries
+              .filter(e => !attRoot || (e.path !== attRoot && !e.path.startsWith(attRoot + '/')))
+              .filter(e => e.kind === 'root' || e.path.toLowerCase().includes(folderFilter.toLowerCase()))
+              .map(e => (
               <option key={e.path} value={e.path}>
                 {e.kind === 'root' ? e.path
                   : e.kind === 'start' ? `⌂ ${e.label}`
@@ -196,7 +124,8 @@ export default function Sidebar ({
                   : `${'\u00a0'.repeat(e.depth * 2)}${e.label}`}
                 {e.contacts != null ? ` — ${e.contacts.toLocaleString()}` : ''}
               </option>
-            ))}
+            ))
+          })()}
         </select>
         <p className="hint">{folders
           ? `${folders.root} · ${(folders.entries.find(e => e.kind === 'root')?.contacts ?? 0).toLocaleString()} cards`
