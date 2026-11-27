@@ -6,15 +6,23 @@ import { fileToSquareJpeg } from '../lib/image.js'
 import { contactToVcardQr } from '../lib/vcard.js'
 import CategoryPicker from './CategoryPicker.jsx'
 
+const PHONETIC_PRIVATE_FIELDS = [
+  ['X-PHONETIC-LAST-NAME', 'Phonetic Last Name'],
+  ['X-PHONETIC-FIRST-NAME', 'Phonetic First Name'],
+]
 const DEFAULT_PRIVATE_FIELDS = [
+  ['X-ID', 'ID'],
+  ['X-PASSPORT', 'Passport'],
   ['X-POWER', 'Power'],
   ['X-EDUCATION', 'Education'],
   ['X-BIRTHPLACE', 'Birthplace'],
-  ['X-ID', 'ID'],
-  ['X-PASSPORT', 'Passport'],
+  ['X-EMERGENCY-CONTACT', 'Emergency Contact'],
+  ['X-RELATIONSHIP', 'Relationship'],
   ['X-WECHAT', 'WeChat'],
   ['X-XCOM', 'X.com'],
+  ['X-WHATSAPP', 'WhatsApp'],
 ]
+const ALL_PRIVATE_FIELDS = [...PHONETIC_PRIVATE_FIELDS, ...DEFAULT_PRIVATE_FIELDS]
 
 function normalizePrivateFields (fields) {
   const list = Array.isArray(fields) ? fields.map(f => ({ key: String(f?.key || '').trim().toUpperCase(), value: String(f?.value ?? '') })) : []
@@ -23,15 +31,15 @@ function normalizePrivateFields (fields) {
     if (!f.key) continue
     if (!byKey.has(f.key)) byKey.set(f.key, f.value)
   }
-  const out = DEFAULT_PRIVATE_FIELDS.map(([key]) => ({ key, value: byKey.get(key) ?? '' }))
+  const out = ALL_PRIVATE_FIELDS.map(([key]) => ({ key, value: byKey.get(key) ?? '' }))
   for (const [key, value] of byKey.entries()) {
-    if (!DEFAULT_PRIVATE_FIELDS.some(([k]) => k === key)) out.push({ key, value })
+    if (!ALL_PRIVATE_FIELDS.some(([k]) => k === key)) out.push({ key, value })
   }
   return out
 }
 
 function privateFieldLabel (key) {
-  return DEFAULT_PRIVATE_FIELDS.find(([k]) => k === key)?.[1] || key
+  return ALL_PRIVATE_FIELDS.find(([k]) => k === key)?.[1] || key
 }
 
 function Avatar ({ contact, size = 48 }) {
@@ -336,6 +344,7 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
       const contactId = draft?.uid || draft?.id || selected?.personId
       const res = await smartCall(phone, contactId)
       const rec = res?.recording
+      const recFiles = Array.isArray(rec?.files) ? rec.files : (rec?.file ? [rec.file] : [])
       if (!res?.ok) {
         setCallMsg({ key, ok: false, text: res?.error || 'Call failed' })
         setActiveCallKey('')
@@ -345,7 +354,7 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
       let text = res.action === 'answer' ? 'Answered incoming' : res.action === 'offhook' ? 'Call in progress' : 'Dialing'
       if (res.incomingNumber) text += ` · ${res.incomingNumber}`
       let ok = true
-      if (rec?.status === 'started') text += ` · Recording: ${rec.file}`
+      if (rec?.status === 'started') text += ` · Recording: ${recFiles.join(', ')}`
       else if (rec?.status === 'failed') { text += ` · Rec failed: ${rec.message || 'unknown'}`; ok = false }
       setCallMsg({ key, ok, text })
     } catch (e) {
@@ -364,11 +373,14 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
     try {
       const res = await endCall()
       const rec = res?.recording
+      const recFiles = Array.isArray(rec?.files) ? rec.files : (rec?.file ? [rec.file] : [])
       const parts = []
       if (res?.ok) parts.push('Ended')
       else parts.push(res?.error || 'End call failed')
-      if (rec?.status === 'saved') parts.push(`Saved ${rec.file}`)
-      else if (rec?.status === 'failed') parts.push(`Rec failed: ${rec.message || 'unknown'}`)
+      if (rec?.status === 'saved') {
+        parts.push(`Saved ${recFiles.join(', ')}`)
+        if (rec?.message) parts.push(rec.message)
+      } else if (rec?.status === 'failed') parts.push(`Rec failed: ${rec.message || 'unknown'}`)
       else if (rec?.status === 'none') parts.push('No active recording')
       setCallMsg({ key, ok: !!res?.ok && rec?.status !== 'failed', text: parts.join(' · ') })
       if (rec?.status === 'saved' && (draft?.uid || draft?.id)) {
@@ -497,15 +509,6 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
 
   const vcardQr = contactToVcardQr(draft)
   const update = (field, value) => setDraft(d => ({ ...d, [field]: value }))
-
-  const handleGenerateUid = () => {
-    if (draft?.has_uid && draft?.uid) {
-      const ok = window.confirm('Generate a new UID? This will rename the vCard file and move attachments on Save.')
-      if (!ok) return
-    }
-    const newUid = crypto.randomUUID()
-    setDraft(d => ({ ...d, uid: newUid, id: newUid, has_uid: true }))
-  }
 
   const handleSave = async () => {
     if (!onSave || !draft) return
@@ -664,16 +667,6 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
         )}
         {uidCopied && <span className="uid-note">Copied</span>}
         {uidError && <span className="uid-note error">{uidError}</span>}
-        {editing && (
-          <button
-            type="button"
-            className="btn sm"
-            onClick={handleGenerateUid}
-            title="Generate a new UUID (applied on Save)"
-          >
-            new
-          </button>
-        )}
         {draft.file_path && (
           <button
             className={'uid-box vcard-box' + (vcardCopied ? ' copied' : '')}
@@ -706,6 +699,31 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
               <label>Nickname</label>
               <input className="edit-input" value={draft.nickname || ''} onChange={e => update('nickname', e.target.value)} />
             </div>
+          </div>
+
+          <div className="edit-row edit-row-2">
+            {PHONETIC_PRIVATE_FIELDS.map(([key, label]) => {
+              const list = normalizePrivateFields(draft.private_fields)
+              const field = list.find(f => f.key === key) || { key, value: '' }
+              return (
+                <div className="edit-field" key={key}>
+                  <label>{label}</label>
+                  <input
+                    className="edit-input"
+                    value={field.value}
+                    onChange={e => {
+                      const value = e.target.value
+                      setDraft(d => {
+                        const next = normalizePrivateFields(d.private_fields)
+                        const idx = next.findIndex(x => x.key === key)
+                        if (idx >= 0) next[idx] = { ...next[idx], value }
+                        return { ...d, private_fields: next }
+                      })
+                    }}
+                  />
+                </div>
+              )
+            })}
           </div>
 
           <div className="edit-row edit-row-2">
@@ -760,7 +778,9 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
           <input className="edit-input" value={draft.role || ''} onChange={e => update('role', e.target.value)} />
 
           <label>Private fields</label>
-          {normalizePrivateFields(draft.private_fields).map(f => (
+          {normalizePrivateFields(draft.private_fields)
+            .filter(f => !PHONETIC_PRIVATE_FIELDS.some(([k]) => k === f.key))
+            .map(f => (
             <div key={f.key} style={{ marginBottom: 8 }}>
               <label style={{ fontSize: 11, opacity: 0.8 }}>{privateFieldLabel(f.key)}</label>
               <input

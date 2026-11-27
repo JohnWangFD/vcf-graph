@@ -37,6 +37,14 @@ pub struct CompactContact {
     pub anniversary: String,
     #[serde(default)]
     pub note: String,
+    #[serde(default)]
+    pub phones: Vec<Phone>,
+    #[serde(default)]
+    pub emails: Vec<Email>,
+    #[serde(default)]
+    pub addresses: Vec<Address>,
+    #[serde(default)]
+    pub private_fields: Vec<PrivateField>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -146,8 +154,10 @@ pub struct GraphData {
 }
 
 struct ActiveRecording {
-    child: std::process::Child,
-    temp_path: PathBuf,
+    caller_child: std::process::Child,
+    mic_child: std::process::Child,
+    caller_temp: PathBuf,
+    mic_temp: PathBuf,
     final_path: PathBuf,
     uid: String,
     started_at: u64,
@@ -718,12 +728,79 @@ fn parse_cli_args() -> Result<CliArgs, String> {
     Ok(out)
 }
 
-fn load_all(root: &Path) -> HashMap<String, Contact> {
+fn legacy_uid_to_hyphenated(uid: &str) -> Option<String> {
+    if uid.len() != 36 || uid.contains('-') {
+        return None;
+    }
+    if !uid.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let mut chars: Vec<char> = uid.chars().collect();
+    for idx in [8usize, 13, 18, 23] {
+        if let Some(ch) = chars.get_mut(idx) { *ch = '-'; }
+    }
+    let new_uid: String = chars.into_iter().collect();
+    if new_uid == uid { None } else { Some(new_uid) }
+}
+
+fn migrate_legacy_uid(attachments_base: &Path, c: Contact) -> Contact {
+    let Some(new_uid) = legacy_uid_to_hyphenated(&c.uid) else { return c };
+    let old_uid = c.uid.clone();
+    let old_path = PathBuf::from(&c.file_path);
+    let Some(parent) = old_path.parent() else { return c };
+    let new_path = parent.join(format!("{}.vcf", new_uid));
+    if new_path.exists() {
+        eprintln!("uid migration skipped (target vcf exists): {} -> {}", old_uid, new_uid);
+        return c;
+    }
+    let new_att = person_attachments_dir(attachments_base, &new_uid);
+    if new_att.exists() {
+        eprintln!("uid migration skipped (target attachment dir exists): {} -> {}", old_uid, new_uid);
+        return c;
+    }
+    if safe_attachment_name(&new_uid).is_err() {
+        eprintln!("uid migration skipped (unsafe target uid): {} -> {}", old_uid, new_uid);
+        return c;
+    }
+
+    let mut updated = c.clone();
+    updated.uid = new_uid.clone();
+    updated.id = new_uid.clone();
+    updated.has_uid = true;
+    updated.file_path = new_path.to_string_lossy().to_string();
+    let content = serialize_vcard(&updated);
+    if let Err(e) = fs::write(&new_path, content) {
+        eprintln!("uid migration write failed {} -> {}: {}", old_uid, new_uid, e);
+        return c;
+    }
+    if let Err(e) = move_attachments_dir(attachments_base, &old_uid, &new_uid) {
+        eprintln!("uid migration attachment move failed {} -> {}: {}", old_uid, new_uid, e);
+        let _ = fs::remove_file(&new_path);
+        return c;
+    }
+    if old_path != new_path {
+        if let Err(e) = fs::remove_file(&old_path) {
+            eprintln!("uid migration old vcf remove failed {} -> {}: {}", old_uid, new_uid, e);
+            let _ = fs::remove_file(&new_path);
+            let _ = move_attachments_dir(attachments_base, &new_uid, &old_uid);
+            return c;
+        }
+    }
+    eprintln!("uid migrated: {} -> {}", old_uid, new_uid);
+    updated
+}
+
+fn load_all(scan_root: &Path, attachments_base: &Path) -> HashMap<String, Contact> {
     let mut map = HashMap::new();
-    for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
+    for entry in WalkDir::new(scan_root).into_iter().filter_map(|e| e.ok()) {
         let path = entry.path();
         if path.extension().map(|e| e == "vcf").unwrap_or(false) {
             if let Some(c) = parse_vcard(&path.to_path_buf()) {
+                let c = migrate_legacy_uid(attachments_base, c);
+                if map.contains_key(&c.uid) {
+                    eprintln!("uid migration/load skipped (duplicate uid in scan): {}", c.uid);
+                    continue;
+                }
                 map.insert(c.uid.clone(), c);
             }
         }
@@ -954,12 +1031,12 @@ fn save_positions_cache(path: &Path, root: &Path, hash: &str, positions: &HashMa
     }
 }
 
-fn attachments_root(vault_root: &Path) -> PathBuf {
-    vault_root.join("attachments")
+fn attachments_root(base_dir: &Path) -> PathBuf {
+    base_dir.join("attachments")
 }
 
-fn person_attachments_dir(vault_root: &Path, uid: &str) -> PathBuf {
-    attachments_root(vault_root).join(uid)
+fn person_attachments_dir(base_dir: &Path, uid: &str) -> PathBuf {
+    attachments_root(base_dir).join(uid)
 }
 
 /// Validates a single attachment filename. Rejects path separators, traversal,
@@ -1796,6 +1873,10 @@ fn to_compact(c: &Contact) -> CompactContact {
         bday: c.bday.clone(),
         anniversary: c.anniversary.clone(),
         note: c.note.clone(),
+        phones: c.phones.clone(),
+        emails: c.emails.clone(),
+        addresses: c.addresses.clone(),
+        private_fields: c.private_fields.clone(),
     }
 }
 
@@ -1978,7 +2059,7 @@ async fn main() {
     let state: State = Arc::new(Mutex::new(AppState {
         start: start.clone(),
         root: start.clone(),
-        db: load_all(&start),
+        db: load_all(&start, &start),
         recording: None,
         dist_dir,
     }));
@@ -1996,6 +2077,7 @@ async fn main() {
     };
     let addr = builder.local_addr();
     println!("VCF backend listening on http://{} (root: {})", addr, start.display());
+    start_hfp_uplink_monitor();
 
     if cli.open {
         let url = format!("http://{}/", addr);
@@ -2028,44 +2110,6 @@ fn json_str(v: &serde_json::Value, key: &str) -> String {
     v.get(key).and_then(|x| x.as_str()).unwrap_or("").to_string()
 }
 
-fn is_bluez_hfp(v: &serde_json::Value) -> bool {
-    let name = json_str(v, "name").to_lowercase();
-    let props = v.get("properties").cloned().unwrap_or(serde_json::Value::Null);
-    let profile = json_str(&props, "bluetooth.profile").to_lowercase();
-    let api = json_str(&props, "device.api").to_lowercase();
-    let bus = json_str(&props, "device.bus").to_lowercase();
-    let bluez = name.contains("bluez") || api.contains("bluez") || bus == "bluetooth";
-    let hfp = profile.contains("headset") || profile.contains("handsfree") || profile.contains("hsp") || profile.contains("hfp")
-        || name.contains("headset") || name.contains("handsfree");
-    bluez && hfp
-}
-
-fn is_bluez_audio(v: &serde_json::Value) -> bool {
-    let name = json_str(v, "name").to_lowercase();
-    let props = v.get("properties").cloned().unwrap_or(serde_json::Value::Null);
-    let api = json_str(&props, "device.api").to_lowercase();
-    let bus = json_str(&props, "device.bus").to_lowercase();
-    name.contains("bluez") || api.contains("bluez") || bus == "bluetooth"
-}
-
-fn has_connected_bluez_call_card() -> bool {
-    let Some(cards) = pactl_json(&["-f", "json", "list", "cards"]) else { return false };
-    let Some(arr) = cards.as_array() else { return false };
-    arr.iter().any(|c| {
-        let props = c.get("properties").cloned().unwrap_or(serde_json::Value::Null);
-        let api = json_str(&props, "device.api").to_lowercase();
-        let bus = json_str(&props, "device.bus").to_lowercase();
-        let conn = json_str(&props, "api.bluez5.connection").to_lowercase();
-        let name = json_str(c, "name").to_lowercase();
-        let bluez = api.contains("bluez") || bus == "bluetooth" || name.contains("bluez");
-        let connected = conn.is_empty() || conn == "connected";
-        let profile = json_str(c, "active_profile").to_lowercase();
-        let ag = profile.contains("audio-gateway") || profile.contains("headset-head-unit")
-            || profile.contains("handsfree") || profile.contains("hsp") || profile.contains("hfp");
-        bluez && connected && ag
-    })
-}
-
 fn pactl_default(name: &str) -> Option<String> {
     let out = std::process::Command::new("pactl").args([name]).output().ok()?;
     if !out.status.success() { return None; }
@@ -2073,56 +2117,142 @@ fn pactl_default(name: &str) -> Option<String> {
     if s.is_empty() { None } else { Some(s) }
 }
 
-fn default_record_device() -> Option<(String, String)> {
-    let sink = pactl_default("get-default-sink")?;
-    let monitor = format!("{}.monitor", sink);
-    let sources = pactl_json(&["-f", "json", "list", "sources"]);
-    let source_name = pactl_default("get-default-source")
-        .filter(|s| !s.contains(".monitor"))
-        .or_else(|| {
-            sources.as_ref()
-                .and_then(|v| v.as_array())
-                .and_then(|arr| arr.iter().find(|s| {
-                    let n = json_str(s, "name");
-                    !n.is_empty() && !n.contains(".monitor")
-                }))
-                .map(|s| json_str(s, "name"))
-        })?;
-    let monitor_name = sources.as_ref()
-        .and_then(|v| v.as_array())
-        .and_then(|arr| arr.iter().find(|s| json_str(s, "name") == monitor))
-        .map(|s| json_str(s, "name"))
-        .unwrap_or(monitor);
-    Some((monitor_name, source_name))
-}
-
-fn find_record_device() -> Option<(String, String)> {
-    let sources = pactl_json(&["-f", "json", "list", "sources"]);
-    let sinks = pactl_json(&["-f", "json", "list", "sinks"]);
-    if let (Some(sources), Some(sinks)) = (sources.as_ref(), sinks.as_ref()) {
-        let source_arr = sources.as_array();
-        let sink_arr = sinks.as_array();
-        if let (Some(source_arr), Some(sink_arr)) = (source_arr, sink_arr) {
-            let pick_source = source_arr.iter().find(|s| is_bluez_hfp(s))
-                .or_else(|| source_arr.iter().find(|s| is_bluez_audio(s) && !json_str(s, "name").contains(".monitor")));
-            let pick_sink = sink_arr.iter().find(|s| is_bluez_hfp(s))
-                .or_else(|| sink_arr.iter().find(|s| is_bluez_audio(s)));
-            if let (Some(src), Some(sink)) = (pick_source, pick_sink) {
-                let source_name = json_str(src, "name");
-                let sink_name = json_str(sink, "name");
-                if !source_name.is_empty() && !sink_name.is_empty() {
-                    let monitor = format!("{}.monitor", sink_name);
-                    let monitor_name = source_arr.iter()
-                        .find(|s| json_str(s, "name") == monitor)
-                        .map(|s| json_str(s, "name"))
-                        .unwrap_or(monitor);
-                    return Some((monitor_name, source_name));
-                }
-            }
+fn parse_bluez_output_node(pw_link_i: &str) -> Option<String> {
+    for line in pw_link_i.lines() {
+        let token = line.split_whitespace().next().unwrap_or("");
+        let node = token.split(':').next().unwrap_or(token);
+        let node = node.trim();
+        if node.starts_with("bluez_output.") && !node.is_empty() {
+            return Some(node.to_string());
         }
     }
-    // Fallback: default sink monitor + default source (no Bluetooth required).
-    default_record_device()
+    None
+}
+
+fn active_bluez_output_node() -> Option<String> {
+    let out = std::process::Command::new("pw-link").args(["-i"]).output().ok()?;
+    if !out.status.success() { return None; }
+    parse_bluez_output_node(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn caller_monitor_target(default_sink: &str) -> String {
+    format!("{}.monitor", default_sink.trim())
+}
+
+fn select_mic_source(default_source: &str, sources: &[String]) -> Option<String> {
+    let def = default_source.trim();
+    if !def.is_empty() && !def.starts_with("bluez_") && !def.contains(".monitor") {
+        return Some(def.to_string());
+    }
+    sources.iter().find(|s| {
+        let n = s.trim();
+        !n.is_empty() && !n.starts_with("bluez_") && !n.contains(".monitor")
+    }).cloned()
+}
+
+fn pw_link_lines(args: &[&str]) -> Vec<String> {
+    std::process::Command::new("pw-link")
+        .args(args)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+fn bluez_output_input_ports(node: &str) -> Vec<String> {
+    let prefix = format!("{}:", node);
+    pw_link_lines(&["-i"]).into_iter().filter(|l| l.starts_with(&prefix)).collect()
+}
+
+fn mic_capture_ports(mic_node: &str) -> Vec<String> {
+    let prefix = format!("{}:", mic_node);
+    let mut ports: Vec<String> = pw_link_lines(&["-o"]).into_iter().filter(|l| l.starts_with(&prefix) && l.contains("capture")).collect();
+    if ports.is_empty() {
+        ports = pw_link_lines(&["-o"]).into_iter().filter(|l| l.starts_with(&prefix)).collect();
+    }
+    ports
+}
+
+fn port_links(port: &str) -> Vec<String> {
+    pw_link_lines(&["-l", port])
+}
+
+fn ensure_pw_link(out_port: &str, in_port: &str) -> Result<bool, String> {
+    let links = port_links(in_port);
+    if links.iter().any(|l| l.contains(out_port)) {
+        return Ok(false);
+    }
+    let out = std::process::Command::new("pw-link")
+        .args([out_port, in_port])
+        .output()
+        .map_err(|e| format!("pw-link failed: {}", e))?;
+    if out.status.success() {
+        return Ok(true);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if stderr.to_lowercase().contains("already") {
+        return Ok(false);
+    }
+    Err(if stderr.is_empty() { "pw-link failed".to_string() } else { stderr })
+}
+
+fn hfp_mic_target() -> Option<String> {
+    let default_source = pactl_default("get-default-source").unwrap_or_default();
+    let source_names: Vec<String> = pactl_json(&["-f", "json", "list", "sources"])
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| json_str(&s, "name"))
+        .filter(|n| !n.trim().is_empty())
+        .collect();
+    select_mic_source(&default_source, &source_names)
+}
+
+fn hfp_uplink_link_once(last: &mut Option<(String, String)>) {
+    let Some(bt_node) = active_bluez_output_node() else {
+        if last.take().is_some() {
+            eprintln!("hfp-uplink: call ended, links cleared by node removal");
+        }
+        return;
+    };
+    let Some(mic) = hfp_mic_target() else {
+        eprintln!("hfp-uplink: no suitable microphone source");
+        return;
+    };
+
+    let in_ports = bluez_output_input_ports(&bt_node);
+    let out_ports = mic_capture_ports(&mic);
+    if in_ports.is_empty() || out_ports.is_empty() {
+        eprintln!("hfp-uplink: missing ports bt={:?} mic={:?}", in_ports, out_ports);
+        return;
+    }
+
+    let mut changed = false;
+    for (i, in_port) in in_ports.iter().enumerate() {
+        let out_port = if out_ports.len() == 1 { &out_ports[0] } else { out_ports.get(i).unwrap_or(&out_ports[0]) };
+        match ensure_pw_link(out_port, in_port) {
+            Ok(true) => changed = true,
+            Ok(false) => {}
+            Err(e) => eprintln!("hfp-uplink: link {} -> {} failed: {}", out_port, in_port, e),
+        }
+    }
+
+    let state_now = Some((bt_node.clone(), mic.clone()));
+    if changed || last.as_ref() != state_now.as_ref() {
+        eprintln!("hfp-uplink: mic {} -> {}", mic, bt_node);
+    }
+    *last = state_now;
+}
+
+fn start_hfp_uplink_monitor() {
+    std::thread::spawn(|| {
+        let mut last: Option<(String, String)> = None;
+        loop {
+            hfp_uplink_link_once(&mut last);
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+        }
+    });
 }
 
 fn recording_timestamp() -> String {
@@ -2191,63 +2321,125 @@ fn recording_filename(phone: &str, action: &str, sink_name: &str, source_name: &
 }
 
 fn start_call_recording(state: &State, uid: &str, phone: &str, action: &str) -> serde_json::Value {
-    let (monitor, mic) = match find_record_device() {
-        Some(v) => v,
-        None => return serde_json::json!({ "status": "failed", "message": "No audio sink/source available for recording" }),
+    let mut bt_node: Option<String> = active_bluez_output_node();
+    if bt_node.is_none() {
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            bt_node = active_bluez_output_node();
+            if bt_node.is_some() { break; }
+        }
+    }
+    let Some(bt_node) = bt_node else {
+        return serde_json::json!({
+            "status": "failed",
+            "message": "No active bluez_output.<MAC>.<n> node found after waiting 10s; recording not started"
+        });
     };
 
-    let root = { state.lock().unwrap().root.clone() };
+    let Some(sink) = pactl_default("get-default-sink") else {
+        return serde_json::json!({ "status": "failed", "message": "No default sink available for recording" });
+    };
+    let caller_target = caller_monitor_target(&sink);
+
+    let default_source = pactl_default("get-default-source").unwrap_or_default();
+    let source_names: Vec<String> = pactl_json(&["-f", "json", "list", "sources"])
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| json_str(&s, "name"))
+        .filter(|n| !n.trim().is_empty())
+        .collect();
+    let Some(mic_target) = select_mic_source(&default_source, &source_names) else {
+        return serde_json::json!({ "status": "failed", "message": "No suitable non-bluez microphone source found; recording not started" });
+    };
+
+    let base = { state.lock().unwrap().start.clone() };
     let dir = if uid.trim().is_empty() {
-        root.join("attachments")
+        base.join("attachments")
     } else {
-        person_attachments_dir(&root, uid)
+        person_attachments_dir(&base, uid)
     };
     if let Err(e) = std::fs::create_dir_all(&dir) {
         return serde_json::json!({ "status": "failed", "message": format!("attachment dir failed: {}", e) });
     }
 
     let ts = recording_timestamp();
-    let filename = recording_filename(phone, action, &monitor, &mic, &ts);
+    let filename = recording_filename(phone, action, &caller_target, &mic_target, &ts);
     let final_path = unique_path(&dir, &filename);
     let final_name = final_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(filename);
     let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-    let temp_path = std::env::temp_dir().join(format!("kingraph-rec-{}-{}.m4a", std::process::id(), epoch));
+    let pid = std::process::id();
+    let caller_temp = std::env::temp_dir().join(format!("kingraph-rec-{}-{}-caller.wav", pid, epoch));
+    let mic_temp = std::env::temp_dir().join(format!("kingraph-rec-{}-{}-mic.wav", pid, epoch));
 
     // Stop any existing recording first.
     let _ = stop_call_recording(state);
 
-    let child = match std::process::Command::new("ffmpeg")
-        .args([
-            "-nostdin", "-y", "-loglevel", "error",
-            "-f", "pulse", "-i", &monitor,
-            "-f", "pulse", "-i", &mic,
-            "-map", "0:a", "-map", "1:a",
-            "-c:a", "aac", "-b:a", "128k",
-        ])
-        .arg(&temp_path)
+    let caller_child = match std::process::Command::new("pw-record")
+        .args(["--target", &caller_target, "--rate", "48000", "--channels", "1"])
+        .arg(&caller_temp)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn() {
         Ok(c) => c,
-        Err(e) => return serde_json::json!({ "status": "failed", "message": format!("ffmpeg start failed: {}", e) }),
+        Err(e) => return serde_json::json!({ "status": "failed", "message": format!("pw-record caller start failed: {}", e) }),
+    };
+
+    let mic_child = match std::process::Command::new("pw-record")
+        .args(["--target", &mic_target, "--rate", "48000", "--channels", "1"])
+        .arg(&mic_temp)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::process::Command::new("kill").args(["-INT", &caller_child.id().to_string()]).status();
+            let mut c = caller_child;
+            let _ = c.kill();
+            let _ = c.wait();
+            let _ = std::fs::remove_file(&caller_temp);
+            return serde_json::json!({ "status": "failed", "message": format!("pw-record mic start failed: {}", e) });
+        }
     };
 
     let mut st = state.lock().unwrap();
     st.recording = Some(ActiveRecording {
-        child,
-        temp_path: temp_path.clone(),
-        final_path: final_path.clone(),
+        caller_child,
+        mic_child,
+        caller_temp,
+        mic_temp,
+        final_path,
         uid: uid.to_string(),
         started_at: epoch,
     });
     serde_json::json!({
         "status": "started",
         "file": final_name,
-        "monitor": monitor,
-        "mic": mic,
+        "files": [final_name],
+        "caller": caller_target,
+        "mic": mic_target,
+        "bt_node": bt_node,
         "action": action,
     })
+}
+
+fn stop_child_gracefully(child: &mut std::process::Child) {
+    let pid = child.id();
+    let _ = std::process::Command::new("kill").args(["-INT", &pid.to_string()]).status();
+    let mut exited = false;
+    for _ in 0..50 {
+        match child.try_wait() {
+            Ok(Some(_)) => { exited = true; break; }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(_) => break,
+        }
+    }
+    if !exited {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
 }
 
 fn stop_call_recording(state: &State) -> serde_json::Value {
@@ -2256,40 +2448,50 @@ fn stop_call_recording(state: &State) -> serde_json::Value {
         return serde_json::json!({ "status": "none" });
     };
 
-    let pid = rec.child.id();
-    let _ = std::process::Command::new("kill").args(["-INT", &pid.to_string()]).status();
+    stop_child_gracefully(&mut rec.caller_child);
+    stop_child_gracefully(&mut rec.mic_child);
 
-    // Wait up to ~5s for clean finalization.
-    let mut exited = false;
-    for _ in 0..50 {
-        match rec.child.try_wait() {
-            Ok(Some(_)) => { exited = true; break; }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
-            Err(_) => break,
+    if !rec.caller_temp.is_file() || !rec.mic_temp.is_file() {
+        let _ = std::fs::remove_file(&rec.caller_temp);
+        let _ = std::fs::remove_file(&rec.mic_temp);
+        return serde_json::json!({ "status": "failed", "message": "recording wav files not created; nothing saved", "uid": rec.uid });
+    }
+    if let Some(parent) = rec.final_path.parent() { let _ = std::fs::create_dir_all(parent); }
+
+    let mux = std::process::Command::new("ffmpeg")
+        .args([
+            "-nostdin", "-y", "-loglevel", "error",
+            "-i",
+        ])
+        .arg(&rec.caller_temp)
+        .args(["-i"])
+        .arg(&rec.mic_temp)
+        .args(["-map", "0:a", "-map", "1:a", "-c:a", "aac", "-b:a", "128k"])
+        .arg(&rec.final_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output();
+
+    let _ = std::fs::remove_file(&rec.caller_temp);
+    let _ = std::fs::remove_file(&rec.mic_temp);
+
+    match mux {
+        Ok(out) if out.status.success() && rec.final_path.is_file() => {
+            let name = rec.final_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            serde_json::json!({ "status": "saved", "file": name.clone(), "files": [name], "uid": rec.uid })
+        }
+        Ok(out) => {
+            let _ = std::fs::remove_file(&rec.final_path);
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let msg = if stderr.is_empty() { "ffmpeg mux failed; nothing saved".to_string() } else { format!("ffmpeg mux failed; nothing saved: {}", stderr) };
+            serde_json::json!({ "status": "failed", "message": msg, "uid": rec.uid })
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&rec.final_path);
+            serde_json::json!({ "status": "failed", "message": format!("ffmpeg mux failed to start; nothing saved: {}", e), "uid": rec.uid })
         }
     }
-    if !exited {
-        let _ = rec.child.kill();
-        let _ = rec.child.wait();
-    } else {
-        let _ = rec.child.wait();
-    }
-
-    if !rec.temp_path.is_file() {
-        return serde_json::json!({ "status": "failed", "message": "recording file not created", "uid": rec.uid });
-    }
-    if let Some(parent) = rec.final_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Err(e) = std::fs::rename(&rec.temp_path, &rec.final_path) {
-        // fallback copy
-        if let Err(e2) = std::fs::copy(&rec.temp_path, &rec.final_path) {
-            return serde_json::json!({ "status": "failed", "message": format!("move failed: {}; copy failed: {}", e, e2), "uid": rec.uid });
-        }
-        let _ = std::fs::remove_file(&rec.temp_path);
-    }
-    let name = rec.final_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    serde_json::json!({ "status": "saved", "file": name, "uid": rec.uid })
 }
 
 fn adb_shell(args: &[&str]) -> Result<std::process::Output, std::io::Error> {
@@ -2648,7 +2850,7 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
         if !is_allowed_root(&candidate, &start) {
             return Ok(text_response(StatusCode::FORBIDDEN, "folder outside the vault"));
         }
-        let fresh = load_all(&candidate);
+        let fresh = load_all(&candidate, &start);
         let count = fresh.len();
         {
             let mut st = state.lock().unwrap();
@@ -2718,8 +2920,8 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
 
     // GET /api/reload  (re-scan the folder)
     if method == Method::GET && path == "/api/reload" {
-        let root = state.lock().unwrap().root.clone();
-        let fresh = load_all(&root);
+        let (root, start) = { let st = state.lock().unwrap(); (st.root.clone(), st.start.clone()) };
+        let fresh = load_all(&root, &start);
         {
             let mut st = state.lock().unwrap();
             st.db = fresh;
@@ -2770,14 +2972,26 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
 
     // GET /api/search?q=
     if method == Method::GET && path == "/api/search" {
-        let q = query.as_deref().unwrap_or("").to_lowercase();
-        let q = q.strip_prefix("q=").unwrap_or(&q).to_lowercase();
+        let q_raw = query.as_deref().unwrap_or("");
+        let q_raw = q_raw.strip_prefix("q=").unwrap_or(q_raw);
+        let q = q_raw.to_lowercase();
+        let norm_phone = |s: &str| s.chars().filter(|c| c.is_ascii_digit() || *c == '+').collect::<String>();
+        let q_phone = norm_phone(&q);
         let st = state.lock().unwrap();
         let results: Vec<&Contact> = st.db.values().filter(|c| {
             if q.is_empty() { return true; }
             c.name.to_lowercase().contains(&q)
                 || c.nickname.to_lowercase().contains(&q)
+                || c.uid.to_lowercase().contains(&q)
+                || c.id.to_lowercase().contains(&q)
                 || c.emails.iter().any(|e| e.value.to_lowercase().contains(&q))
+                || c.phones.iter().any(|p| {
+                    p.value.to_lowercase().contains(&q)
+                        || (!q_phone.is_empty() && norm_phone(&p.value).contains(&q_phone))
+                })
+                || c.addresses.iter().any(|a| a.value.to_lowercase().contains(&q))
+                || c.private_fields.iter().any(|f| f.key.to_lowercase().contains(&q) || f.value.to_lowercase().contains(&q))
+                || c.note.to_lowercase().contains(&q)
                 || c.title.to_lowercase().contains(&q)
                 || c.org.to_lowercase().contains(&q)
                 || c.categories.iter().any(|cat| cat.to_lowercase().contains(&q))
@@ -2825,12 +3039,12 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
         let Some(updated) = parse_vcard(&PathBuf::from(&existing.file_path)) else {
             return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, "reparse error"));
         };
-        let root = st.root.clone();
+        let base = st.start.clone();
         let old_id = id.clone();
         st.db.remove(&id);
         st.db.insert(updated.uid.clone(), updated.clone());
         let mut v = serde_json::to_value(&updated).unwrap_or_else(|_| serde_json::json!({}));
-        match move_attachments_dir(&root, &old_id, &updated.uid) {
+        match move_attachments_dir(&base, &old_id, &updated.uid) {
             Ok(_) => {}
             Err(e) if e == "conflict" => {
                 v["attachment_move_conflict"] = serde_json::json!(
@@ -2952,7 +3166,7 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
             let (root, contact_uid) = {
                 let st = state.lock().unwrap();
                 let Some(c) = st.db.get(&id) else { return Ok(not_found()); };
-                (st.root.clone(), c.uid.clone())
+                (st.start.clone(), c.uid.clone())
             };
             let dir = person_attachments_dir(&root, &contact_uid);
             let log_path = dir.join("log.md");
@@ -2991,7 +3205,7 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
                 let (root, contact_uid) = {
                     let st = state.lock().unwrap();
                     let Some(c) = st.db.get(&id) else { return Ok(not_found()); };
-                    (st.root.clone(), c.uid.clone())
+                    (st.start.clone(), c.uid.clone())
                 };
                 let dir = person_attachments_dir(&root, &contact_uid);
                 if let Err(e) = std::fs::create_dir_all(&dir) {
@@ -3017,7 +3231,7 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
             let (root, contact_uid) = {
                 let st = state.lock().unwrap();
                 let Some(c) = st.db.get(&id) else { return Ok(not_found()); };
-                (st.root.clone(), c.uid.clone())
+                (st.start.clone(), c.uid.clone())
             };
             if after.is_empty() || after == "/" {
                 if method == Method::GET {
@@ -3114,7 +3328,7 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
 
         if uid_changed {
             // Validate new UID is a safe single path component.
-            let root = state.lock().unwrap().root.clone();
+            let (base, scan_root) = { let st = state.lock().unwrap(); (st.start.clone(), st.root.clone()) };
             if let Err(e) = safe_attachment_name(&requested_uid) {
                 return Ok(text_response(StatusCode::BAD_REQUEST, &format!("invalid uid: {}", e)));
             }
@@ -3130,12 +3344,12 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
             let old_path = PathBuf::from(&existing.file_path);
             let new_path = old_path
                 .parent()
-                .unwrap_or(root.as_path())
+                .unwrap_or(scan_root.as_path())
                 .join(format!("{}.vcf", requested_uid));
             if new_path.exists() {
                 return Ok(text_response(StatusCode::CONFLICT, "vcf file already exists for new uid"));
             }
-            let new_att = person_attachments_dir(&root, &requested_uid);
+            let new_att = person_attachments_dir(&base, &requested_uid);
             if new_att.exists() {
                 return Ok(text_response(StatusCode::CONFLICT, "attachment folder already exists for new uid"));
             }
@@ -3148,14 +3362,14 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
             if let Err(e) = fs::write(&new_path, content) {
                 return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("write error: {}", e)));
             }
-            if let Err(e) = move_attachments_dir(&root, &uid, &requested_uid) {
+            if let Err(e) = move_attachments_dir(&base, &uid, &requested_uid) {
                 let _ = fs::remove_file(&new_path);
                 return Ok(text_response(StatusCode::CONFLICT, &format!("attachment move failed: {}", e)));
             }
             if old_path != new_path {
                 if let Err(e) = fs::remove_file(&old_path) {
                     let _ = fs::remove_file(&new_path);
-                    let _ = move_attachments_dir(&root, &requested_uid, &uid);
+                    let _ = move_attachments_dir(&base, &requested_uid, &uid);
                     return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("old vcf remove failed: {}", e)));
                 }
             }
@@ -3843,5 +4057,51 @@ mod uid_change_tests {
         fs::create_dir_all(&new_att).unwrap();
         assert!(new_att.exists());
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod call_recording_tests {
+    use super::*;
+
+    #[test]
+    fn parse_bluez_output_node_finds_bt_node() {
+        let input = "alsa_output.pci:playback_FL\nbluez_output.aa_bb_cc_dd_ee_ff.1:playback_FL\n";
+        assert_eq!(parse_bluez_output_node(input).as_deref(), Some("bluez_output.aa_bb_cc_dd_ee_ff.1"));
+    }
+
+    #[test]
+    fn parse_bluez_output_node_missing_returns_none() {
+        let input = "alsa_output.pci:playback_FL\nalsa_input.pci:capture_FL\n";
+        assert_eq!(parse_bluez_output_node(input), None);
+    }
+
+    #[test]
+    fn select_mic_source_falls_back_from_bluez_default() {
+        let sources = vec![
+            "bluez_input.aa.0".to_string(),
+            "alsa_input.pci.analog-stereo".to_string(),
+            "alsa_output.pci.monitor".to_string(),
+        ];
+        let pick = select_mic_source("bluez_input.aa.0", &sources);
+        assert_eq!(pick.as_deref(), Some("alsa_input.pci.analog-stereo"));
+    }
+
+    #[test]
+    fn select_mic_source_keeps_non_bluez_default() {
+        let sources = vec!["alsa_input.pci.analog-stereo".to_string()];
+        let pick = select_mic_source("alsa_input.pci.analog-stereo", &sources);
+        assert_eq!(pick.as_deref(), Some("alsa_input.pci.analog-stereo"));
+    }
+
+    #[test]
+    fn caller_monitor_target_uses_default_sink_monitor() {
+        assert_eq!(caller_monitor_target("alsa_output.pci.analog-stereo"), "alsa_output.pci.analog-stereo.monitor");
+    }
+
+    #[test]
+    fn recording_filename_uses_single_m4a() {
+        let name = recording_filename("+86138 555 0100", "call", "sink.monitor", "alsa_input.pci", "20261126-153000");
+        assert_eq!(name, "+861385550100_call_sink.monitor_alsa_input.pci_20261126-153000.m4a");
     }
 }

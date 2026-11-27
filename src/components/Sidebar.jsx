@@ -24,6 +24,26 @@ export default function Sidebar ({
   const [phoneMsg, setPhoneMsg] = useState(null)
   const upcoming = useMemo(() => upcomingEvents(contacts || []), [contacts])
   const upcomingTodos = useMemo(() => extractUpcomingTodos(contacts || []), [contacts])
+  const searchResults = useMemo(() => {
+    const q = search.trim().toLowerCase()
+    const qPhone = (search || '').replace(/[^\d+]/g, '')
+    if (!q) return []
+    const match = (c) => {
+      const hay = [
+        c.name, c.nickname, c.org, c.title, c.note,
+        c.uid, c.id,
+        ...(c.categories || []),
+        ...(c.emails || []).map(e => e.value),
+        ...(c.phones || []).map(p => p.value),
+        ...(c.addresses || []).map(a => a.value),
+        ...(c.private_fields || []).flatMap(f => [f.key, f.value]),
+      ].filter(Boolean).join(' ').toLowerCase()
+      if (hay.includes(q)) return true
+      if (qPhone) return (c.phones || []).some(p => (p.value || '').replace(/[^\d+]/g, '').includes(qPhone))
+      return false
+    }
+    return (contacts || []).filter(match).slice(0, 8)
+  }, [contacts, search])
 
   const handleAnswerCall = async () => {
     if (answerBusy || callSessionActive) return
@@ -32,14 +52,15 @@ export default function Sidebar ({
     try {
       const res = await answerCall()
       const rec = res?.recording
+      const recFiles = Array.isArray(rec?.files) ? rec.files : (rec?.file ? [rec.file] : [])
       let text = res?.ok ? 'Answered' : (res?.error || 'Answer failed')
       if (rec?.status === 'started') {
-        text += ` · Recording: ${rec.file}`
+        text += ` · Recording: ${recFiles.join(', ')}`
         onCallSessionChange?.(true)
       } else if (rec?.status === 'failed') {
         text += ` · Recording failed: ${rec.message || ''}`
-      } else if (rec?.file) {
-        text += ` · ${rec.file}`
+      } else if (recFiles.length) {
+        text += ` · ${recFiles.join(', ')}`
       }
       if (res?.ok) onCallSessionChange?.(true)
       setPhoneMsg({ ok: !!res?.ok && rec?.status !== 'failed', text })
@@ -57,11 +78,14 @@ export default function Sidebar ({
     try {
       const res = await endCall()
       const rec = res?.recording
+      const recFiles = Array.isArray(rec?.files) ? rec.files : (rec?.file ? [rec.file] : [])
       const parts = []
       if (res?.ok) parts.push('Ended')
       else parts.push(res?.error || 'End call failed')
-      if (rec?.status === 'saved') parts.push(`Saved: ${rec.file}`)
-      else if (rec?.status === 'failed') parts.push(`Recording failed: ${rec.message || ''}`)
+      if (rec?.status === 'saved') {
+        parts.push(`Saved: ${recFiles.join(', ')}`)
+        if (rec?.message) parts.push(rec.message)
+      } else if (rec?.status === 'failed') parts.push(`Recording failed: ${rec.message || ''}`)
       else if (rec?.status === 'none') parts.push('No active recording')
       setPhoneMsg({ ok: !!res?.ok && rec?.status !== 'failed', text: parts.join(' · ') })
       onCallSessionChange?.(false)
@@ -211,12 +235,36 @@ export default function Sidebar ({
 
       <section>
         <h2>Search</h2>
-        <input
-          className="search"
-          placeholder="Find a person, nickname, email, title or category…"
-          value={search}
-          onChange={e => onSearchChange(e.target.value)}
-        />
+        <div className="search-wrap">
+          <input
+            className="search"
+            placeholder="Find a person, nickname, email, title or category…"
+            value={search}
+            onChange={e => onSearchChange(e.target.value)}
+          />
+          {search.trim() && (
+            <div className="search-results">
+              {searchResults.length === 0 ? (
+                <div className="search-empty">No matches</div>
+              ) : searchResults.map(c => {
+                const id = c.uid || c.id
+                const sub = [c.title, c.org].filter(Boolean).join(' · ') || (c.categories || []).join(', ')
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    className="search-result"
+                    onClick={() => onSelectPerson?.(id)}
+                    title={c.name}
+                  >
+                    <span className="search-result-name">{c.name || 'Unnamed'}</span>
+                    {sub && <span className="search-result-sub">{sub}</span>}
+                  </button>
+                )
+              })}
+            </div>
+          )}
+        </div>
         {upcomingTodos.length > 0 && (
           <div className="upcoming">
             <div className="upcoming-title">Todo</div>
