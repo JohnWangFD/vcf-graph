@@ -232,7 +232,7 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
     try {
       const photo = await fileToSquareJpeg(file)
       const saved = await onSavePhoto(draft.uid || draft.id, photo)
-      setDraft(d => ({ ...d, ...saved, categories: [...(saved.categories || [])], private_fields: normalizePrivateFields(saved.private_fields ?? d?.private_fields) }))
+      setDraft(d => ({ ...d, ...saved, categories: [...(saved.categories || [])], private_fields: normalizePrivateFields(saved.private_fields ?? d?.private_fields), file_path: saved.file_path || d?.file_path || '' }))
     } catch (err) {
       setPhotoError(err.message || 'Photo update failed')
     } finally {
@@ -312,7 +312,7 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
     setVcfMoveError('')
     try {
       const saved = await moveContact(draft.uid, vcfMoveDir)
-      setDraft(prev => ({ ...(prev || {}), ...saved, categories: [...(saved.categories || [])], private_fields: normalizePrivateFields(saved.private_fields ?? prev?.private_fields) }))
+      setDraft(prev => ({ ...(prev || {}), ...saved, categories: [...(saved.categories || [])], private_fields: normalizePrivateFields(saved.private_fields ?? prev?.private_fields), file_path: saved.file_path || prev?.file_path || '' }))
       onContactUpdated?.(saved, selected?.personId)
       setVcfMoveOpen(false)
     } catch (e) {
@@ -381,7 +381,7 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
       if (onSave) {
         const saved = await onSave(nextDraft, selected?.personId)
         if (saved) {
-          setDraft(prev => ({ ...(prev || {}), ...saved, categories: [...(saved.categories || [])], private_fields: normalizePrivateFields(saved.private_fields ?? prev?.private_fields) }))
+          setDraft(prev => ({ ...(prev || {}), ...saved, categories: [...(saved.categories || [])], private_fields: normalizePrivateFields(saved.private_fields ?? prev?.private_fields), file_path: saved.file_path || prev?.file_path || '' }))
         } else {
           setDraft(nextDraft)
         }
@@ -504,7 +504,7 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
     try {
       const photo = await fileToSquareJpeg(blob)
       const saved = await onSavePhoto(draft.uid || draft.id, photo)
-      setDraft(d => ({ ...d, ...saved, categories: [...(saved.categories || [])], private_fields: normalizePrivateFields(saved.private_fields ?? d?.private_fields) }))
+      setDraft(d => ({ ...d, ...saved, categories: [...(saved.categories || [])], private_fields: normalizePrivateFields(saved.private_fields ?? d?.private_fields), file_path: saved.file_path || d?.file_path || '' }))
     } catch (err) {
       setPhotoError(err.message || 'Photo update failed')
     } finally {
@@ -609,7 +609,7 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
       }
       const nextDraft = { ...draft, note: keepNote }
       const saved = await onSave(nextDraft, selected?.personId)
-      if (saved) setDraft(prev => ({ ...(prev || {}), ...saved, categories: [...(saved.categories || [])], private_fields: normalizePrivateFields(saved.private_fields ?? prev?.private_fields) }))
+      if (saved) setDraft(prev => ({ ...(prev || {}), ...saved, categories: [...(saved.categories || [])], private_fields: normalizePrivateFields(saved.private_fields ?? prev?.private_fields), file_path: saved.file_path || prev?.file_path || '' }))
       setNoteDraftText(String(keepNote).replace(/\\n/g, '\n'))
       setEditing(false)
     } catch {
@@ -753,7 +753,7 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
             onClick={handleUidClick}
             title={`${draft.uid}\nClick to copy full UID`}
           >
-            <span className="uid-text">Copy UID</span>
+            <span className="uid-text">UID</span>
             <span className="uid-icon">{uidCopied ? '✓' : '⧉'}</span>
           </button>
         )}
@@ -794,7 +794,16 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
         {editing && (
           <>
             <button className="btn sm primary" onClick={handleSave} disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
-            <button className="btn sm" onClick={() => { const c = graph.contactById.get(selected.personId); setDraft(c ? { ...c, categories: [...(c.categories || [])], private_fields: normalizePrivateFields(c.private_fields) } : null); setEditing(false) }}>Cancel</button>
+            <button className="btn sm" onClick={() => {
+              const c = graph.contactById.get(selected.personId)
+              setDraft(prev => {
+                const base = c ? { ...c, categories: [...(c.categories || [])], private_fields: normalizePrivateFields(c.private_fields) } : null
+                if (base && prev?.file_path && !base.file_path) base.file_path = prev.file_path
+                return base
+              })
+              setEditing(false)
+              if (selected?.personId) fetchContact(selected.personId).then(full => setDraft(prev => prev ? ({ ...prev, ...full, categories: [...(full.categories || [])], private_fields: normalizePrivateFields(full.private_fields ?? prev.private_fields), file_path: full.file_path || prev.file_path || '' }) : prev)).catch(() => {})
+            }}>Cancel</button>
           </>
         )}
         {!editing && (

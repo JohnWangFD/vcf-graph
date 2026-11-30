@@ -80,12 +80,27 @@ export function buildGraph (contacts) {
     return id3
   }
 
+  const UNCATEGORIZED_ID = 'cat:__uncategorized__'
   for (const c of contacts) {
-    c.tagIds = (c.categories || []).map(cat => leafId(cat))
-    for (const cat of (c.categories || [])) {
+    const realCats = (c.categories || []).filter(Boolean)
+    c.tagIds = realCats.map(cat => leafId(cat))
+    for (const cat of realCats) {
       const id = ensureCat(cat)
       if (id && cats.has(id)) cats.get(id).members.push(c)
     }
+  }
+  const uncategorized = contacts.filter(c => !((c.categories || []).filter(Boolean).length))
+  if (uncategorized.length) {
+    cats.set(UNCATEGORIZED_ID, {
+      id: UNCATEGORIZED_ID,
+      name: 'Uncategorized',
+      kind: 'category',
+      level: 1,
+      color: '#94a3b8',
+      parent: null,
+      members: uncategorized
+    })
+    for (const c of uncategorized) c.tagIds = [UNCATEGORIZED_ID]
   }
 
   const nodes = []
@@ -93,6 +108,7 @@ export function buildGraph (contacts) {
   const elements = [] // keep for compatibility
 
   assignCategoryColors(cats)
+  if (cats.has(UNCATEGORIZED_ID)) cats.get(UNCATEGORIZED_ID).color = '#94a3b8'
 
   for (const cn of cats.values()) {
     const data = {

@@ -317,7 +317,8 @@ export default function GraphView({
       const requireAll = !!f.requireAllCategoriesVisible
       const tagHidden = tags.length > 0 && (requireAll ? tags.some(isTagHidden) : tags.every(isTagHidden))
       if (tagHidden) return false
-      if (collapse && tags.length) return false
+      const onlyUncategorized = tags.length === 1 && tags[0] === 'cat:__uncategorized__'
+      if (collapse && tags.length && !onlyUncategorized) return false
       return true
     }
 
@@ -430,6 +431,7 @@ export default function GraphView({
       let drawn = 0
       for (const id of candidates) {
         const attr = g.nodes.get(id); if (!attr || attr.kind!=='person') continue
+        if (!nodeVisible(id, attr)) continue
         const photo = attr.photo || attr.contact?.photo; if (!photo) continue
         const sx = ((attr.x - cam.x) / ratio) + w/2
         const sy = ((attr.y - cam.y) / ratio) + h/2
