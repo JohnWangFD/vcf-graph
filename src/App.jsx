@@ -93,6 +93,13 @@ export default function App () {
   const graph = useMemo(() => buildGraph(contacts), [contacts])
 
   useEffect(() => {
+    const ping = () => fetch('/api/heartbeat', { method: 'POST', keepalive: true }).catch(() => {})
+    ping()
+    const t = setInterval(ping, 5000)
+    return () => clearInterval(t)
+  }, [])
+
+  useEffect(() => {
     if (!selected) return
     const ok =
       (selected.kind === 'person' && graph.contactById.has(selected.personId)) ||

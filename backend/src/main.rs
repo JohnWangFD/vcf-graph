@@ -158,6 +158,7 @@ struct AppState {
     root: PathBuf,
     db: HashMap<String, Contact>,
     dist_dir: Option<PathBuf>,
+    last_heartbeat: Option<std::time::Instant>,
 }
 
 type State = Arc<Mutex<AppState>>;
@@ -667,7 +668,7 @@ fn usage() -> String {
      Scans PATH recursively for .vcf cards. Without an argument it uses\n\
      $KINGRAPH_DIR, then the last used folder, then ~/Contacts.\n\
      --dist DIR   Serve frontend static files from DIR.\n\
-     --open       Open the UI in the default browser.\n\
+     --open       Open the UI in an independent app window (falls back to default browser).\n\
      --port PORT  Listen port (default: 8090, 0 = auto).\n"
         .to_string()
 }
@@ -2102,6 +2103,7 @@ async fn main() {
         root: start.clone(),
         db: load_all(&start, &start),
         dist_dir,
+        last_heartbeat: None,
     }));
     let state_clone = state.clone();
 
@@ -2118,10 +2120,31 @@ async fn main() {
     let addr = builder.local_addr();
     println!("VCF backend listening on http://{} (root: {})", addr, start.display());
     start_hfp_uplink_monitor();
+    start_heartbeat_monitor(state.clone());
 
     if cli.open {
         let url = format!("http://{}/", addr);
-        let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+        let browsers = [
+            "chromium",
+            "chromium-browser",
+            "google-chrome-stable",
+            "google-chrome",
+            "/snap/bin/chromium",
+        ];
+        let mut opened = false;
+        for b in browsers {
+            if std::process::Command::new(b)
+                .arg(format!("--app={}", url))
+                .spawn()
+                .is_ok()
+            {
+                opened = true;
+                break;
+            }
+        }
+        if !opened {
+            let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+        }
     }
 
     let make_svc = make_service_fn(move |_conn| {
@@ -2281,6 +2304,25 @@ fn hfp_uplink_link_once(last: &mut Option<(String, String)>) {
     *last = state_now;
 }
 
+fn start_heartbeat_monitor(state: State) {
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let should_exit = {
+                let st = state.lock().unwrap();
+                match st.last_heartbeat {
+                    Some(t) => t.elapsed() > std::time::Duration::from_secs(20),
+                    None => false,
+                }
+            };
+            if should_exit {
+                eprintln!("No frontend heartbeat for 20s, shutting down.");
+                std::process::exit(0);
+            }
+        }
+    });
+}
+
 fn start_hfp_uplink_monitor() {
     std::thread::spawn(|| {
         let mut last: Option<(String, String)> = None;
@@ -2367,6 +2409,13 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
 
     // GET /api/health
     if method == Method::GET && path == "/api/health" {
+        return Ok(text_response(StatusCode::OK, "ok"));
+    }
+
+    // POST /api/heartbeat
+    if (method == Method::POST || method == Method::GET) && path == "/api/heartbeat" {
+        let mut st = state.lock().unwrap();
+        st.last_heartbeat = Some(std::time::Instant::now());
         return Ok(text_response(StatusCode::OK, "ok"));
     }
 
