@@ -89,8 +89,10 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
   const [noteBusy, setNoteBusy] = useState(false)
   const [noteMsg, setNoteMsg] = useState(null)
   const [uidCopied, setUidCopied] = useState(false)
+  const [uidShortCopied, setUidShortCopied] = useState(false)
   const [uidBusy, setUidBusy] = useState(false)
   const [uidError, setUidError] = useState('')
+  const [vcardCopied, setVcardCopied] = useState(false)
   const [vcfMoveOpen, setVcfMoveOpen] = useState(false)
   const [vcfMoveBusy, setVcfMoveBusy] = useState(false)
   const [vcfMoveError, setVcfMoveError] = useState('')
@@ -109,13 +111,17 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
   const [callMsg, setCallMsg] = useState(null)
   const [endBusy, setEndBusy] = useState('')
   const [activeCallKey, setActiveCallKey] = useState('')
+  const [callLogNote, setCallLogNote] = useState('regular status update')
   const [smsOpen, setSmsOpen] = useState({})
   const [smsDrafts, setSmsDrafts] = useState({})
   const [smsBusy, setSmsBusy] = useState('')
   const [smsMsg, setSmsMsg] = useState(null)
   const uidTimer = useRef(null)
+  const uidShortTimer = useRef(null)
+  const vcardTimer = useRef(null)
   const photoInputRef = useRef(null)
   const lastPersonRef = useRef(null)
+  const pendingCallLogRef = useRef(null)
 
   const loadAttachments = async (id) => {
     if (!id) { setAttachments(null); return }
@@ -177,7 +183,9 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
 
   useEffect(() => {
     setUidCopied(false)
+    setUidShortCopied(false)
     setUidError('')
+    setVcardCopied(false)
     setVcfMoveOpen(false)
     setVcfMoveBusy(false)
     setVcfMoveError('')
@@ -189,6 +197,8 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
     setCallBusy('')
     setCallMsg(null)
     setEndBusy('')
+    setCallLogNote('regular status update')
+    pendingCallLogRef.current = null
     setSmsOpen({})
     setSmsDrafts({})
     setSmsBusy('')
@@ -197,7 +207,13 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
 
   useEffect(() => () => {
     if (uidTimer.current) clearTimeout(uidTimer.current)
+    if (uidShortTimer.current) clearTimeout(uidShortTimer.current)
+    if (vcardTimer.current) clearTimeout(vcardTimer.current)
   }, [])
+
+  useEffect(() => {
+    if (!editing) { setVcfMoveOpen(false); setVcfMoveError('') }
+  }, [editing])
 
   // Picks a file, converts it to 400x400 JPEG locally, then saves just the
   // PHOTO line. The saved card is merged into the draft so a later Save of
@@ -246,11 +262,31 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
       setUidBusy(false)
     }
     if (!uid) { setUidError('Could not create UID'); return }
-    const ok = await copyToClipboard(uid.slice(0, 8))
+    const ok = await copyToClipboard(uid)
     if (!ok) { setUidError('Copy failed'); return }
     setUidCopied(true)
     if (uidTimer.current) clearTimeout(uidTimer.current)
     uidTimer.current = setTimeout(() => setUidCopied(false), 1600)
+  }
+
+  const handleUidShortClick = async () => {
+    const uid = draft?.uid
+    if (!uid) return
+    const ok = await copyToClipboard(uid.slice(0, 8))
+    if (!ok) { setUidError('Copy failed'); return }
+    setUidShortCopied(true)
+    if (uidShortTimer.current) clearTimeout(uidShortTimer.current)
+    uidShortTimer.current = setTimeout(() => setUidShortCopied(false), 1600)
+  }
+
+  const handleVcardClick = async () => {
+    const p = draft?.file_path
+    if (!p) return
+    const ok = await copyToClipboard(p)
+    if (!ok) return
+    setVcardCopied(true)
+    if (vcardTimer.current) clearTimeout(vcardTimer.current)
+    vcardTimer.current = setTimeout(() => setVcardCopied(false), 1600)
   }
 
   const openVcfMove = async () => {
@@ -313,6 +349,19 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
     }
   }
 
+  useEffect(() => {
+    if (!logOpen) return
+    const onKey = (e) => {
+      if (e.key === 'Escape' && !logSaving) { setLogOpen(false); setLogError(''); return }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        if (!logSaving) saveLogHandler()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [logOpen, logSaving, saveLogHandler])
+
   const saveViewNote = async () => {
     if (!draft) return
     const { keepNote, moveToLog } = splitTodoNote(noteDraftText)
@@ -370,20 +419,18 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
     try {
       const contactId = draft?.uid || draft?.id || selected?.personId
       const res = await smartCall(phone, contactId)
-      const rec = res?.recording
-      const recFiles = Array.isArray(rec?.files) ? rec.files : (rec?.file ? [rec.file] : [])
       if (!res?.ok) {
         setCallMsg({ key, ok: false, text: res?.error || 'Call failed' })
         setActiveCallKey('')
+        pendingCallLogRef.current = null
         onCallSessionChange?.(false)
         return
       }
+      const uid = draft?.uid
+      if (uid) pendingCallLogRef.current = { uid, note: callLogNote }
       let text = res.action === 'answer' ? 'Answered incoming' : res.action === 'offhook' ? 'Call in progress' : 'Dialing'
       if (res.incomingNumber) text += ` · ${res.incomingNumber}`
-      let ok = true
-      if (rec?.status === 'started') text += ` · Recording: ${recFiles.join(', ')}`
-      else if (rec?.status === 'failed') { text += ` · Rec failed: ${rec.message || 'unknown'}`; ok = false }
-      setCallMsg({ key, ok, text })
+      setCallMsg({ key, ok: true, text })
     } catch (e) {
       setCallMsg({ key, ok: false, text: e.message || 'Call failed' })
       setActiveCallKey('')
@@ -399,20 +446,27 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
     setCallMsg(null)
     try {
       const res = await endCall()
-      const rec = res?.recording
-      const recFiles = Array.isArray(rec?.files) ? rec.files : (rec?.file ? [rec.file] : [])
-      const parts = []
-      if (res?.ok) parts.push('Ended')
-      else parts.push(res?.error || 'End call failed')
-      if (rec?.status === 'saved') {
-        parts.push(`Saved ${recFiles.join(', ')}`)
-        if (rec?.message) parts.push(rec.message)
-      } else if (rec?.status === 'failed') parts.push(`Rec failed: ${rec.message || 'unknown'}`)
-      else if (rec?.status === 'none') parts.push('No active recording')
-      setCallMsg({ key, ok: !!res?.ok && rec?.status !== 'failed', text: parts.join(' · ') })
-      if (rec?.status === 'saved' && (draft?.uid || draft?.id)) {
-        loadAttachments(draft.uid || draft.id)
+      let text = res?.ok ? 'Ended' : (res?.error || 'End call failed')
+      let ok = !!res?.ok
+      const pending = pendingCallLogRef.current
+      pendingCallLogRef.current = null
+      if (res?.ok && pending?.uid) {
+        try {
+          const note = String(pending.note || '').trim() || 'regular status update'
+          const now = new Date()
+          const pad = n => String(n).padStart(2, '0')
+          const ts = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`
+          const line = `- ${ts} ${note}`
+          const existing = await fetchLog(pending.uid)
+          const nextLog = appendToLog(existing?.content || '', line)
+          await saveLog(pending.uid, nextLog)
+          if (draft?.uid === pending.uid) await loadAttachments(pending.uid)
+          text += ' · Logged'
+        } catch (e) {
+          text += ` · Log failed: ${e.message || 'unknown'}`
+        }
       }
+      setCallMsg({ key, ok, text })
     } catch (e) {
       setCallMsg({ key, ok: false, text: e.message || 'End call failed' })
     } finally {
@@ -571,7 +625,7 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
       ) : (
         <>
           <div className="btn-row" style={{ marginBottom: 8 }}>
-            <button className="btn sm" onClick={openLog}>{attachments?.log?.exists ? 'Edit log' : 'Add log'}</button>
+            <button className="btn sm" onClick={openLog}>Edit log</button>
             <button className="btn sm" onClick={openFolderHandler}>Open folder</button>
             <button className="btn sm" onClick={() => loadAttachments(draft.uid)} disabled={attLoading}>{attLoading ? '…' : 'Refresh'}</button>
           </div>
@@ -579,19 +633,31 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
             <div className="note-preview" title="log.md preview">{attachments.log.preview || '(empty log)'}</div>
           )}
           {attError && <div className="photo-error">{attError}</div>}
-          {logError && <div className="photo-error">{logError}</div>}
+          {!logOpen && logError && <div className="photo-error">{logError}</div>}
           {logOpen && (
-            <div className="note-editor">
-              <textarea
-                className="edit-input"
-                rows={8}
-                value={logDraft}
-                onChange={e => setLogDraft(e.target.value)}
-                placeholder="Write markdown log…"
-              />
-              <div className="btn-row" style={{ marginTop: 8 }}>
-                <button className="btn sm primary" onClick={saveLogHandler} disabled={logSaving}>{logSaving ? 'Saving…' : 'Save log'}</button>
-                <button className="btn sm" onClick={() => { setLogOpen(false); setLogError('') }}>Cancel</button>
+            <div className="log-modal-overlay" onClick={() => { if (!logSaving) { setLogOpen(false); setLogError('') } }}>
+              <div className="log-modal" onClick={e => e.stopPropagation()}>
+                <div className="log-modal-header">
+                  <div>
+                    <h4 style={{ margin: 0 }}>Edit log.md</h4>
+                    <div className="hint" style={{ marginTop: 4 }}>{[draft.first_name, draft.last_name].filter(Boolean).join(' ') || draft.name || draft.uid}</div>
+                  </div>
+                  <button className="btn sm" onClick={() => { if (!logSaving) { setLogOpen(false); setLogError('') } }}>Close</button>
+                </div>
+                <div className="log-modal-body">
+                  <textarea
+                    className="edit-input log-modal-textarea"
+                    value={logDraft}
+                    onChange={e => setLogDraft(e.target.value)}
+                    placeholder="Write markdown log…"
+                    spellCheck={false}
+                  />
+                </div>
+                {logError && <div className="photo-error" style={{ margin: '0 16px 12px' }}>{logError}</div>}
+                <div className="log-modal-actions">
+                  <button className="btn sm primary" onClick={saveLogHandler} disabled={logSaving}>{logSaving ? 'Saving…' : 'Save log'}</button>
+                  <button className="btn sm" onClick={() => { if (!logSaving) { setLogOpen(false); setLogError('') } }} disabled={logSaving}>Cancel</button>
+                </div>
               </div>
             </div>
           )}
@@ -671,17 +737,27 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
       </div>
 
       <div className="uid-row">
-        <span className="uid-label">UID</span>
-        {draft.has_uid && draft.uid ? (
+        {!editing && draft.has_uid && draft.uid && (
+          <button
+            className={'uid-box' + (uidShortCopied ? ' copied' : '')}
+            onClick={handleUidShortClick}
+            title={`${draft.uid}\nClick to copy first 8 characters`}
+          >
+            <span className="uid-text">{draft.uid.slice(0, 8)}</span>
+            <span className="uid-icon">{uidShortCopied ? '✓' : '⧉'}</span>
+          </button>
+        )}
+        {!editing && draft.has_uid && draft.uid && (
           <button
             className={'uid-box' + (uidCopied ? ' copied' : '')}
             onClick={handleUidClick}
-            title={`${draft.uid}\nClick to copy the first 8 characters`}
+            title={`${draft.uid}\nClick to copy full UID`}
           >
-            <span className="uid-text">{draft.uid.slice(0, 8)}<span className="uid-ellipsis">…</span></span>
+            <span className="uid-text">Copy UID</span>
             <span className="uid-icon">{uidCopied ? '✓' : '⧉'}</span>
           </button>
-        ) : (
+        )}
+        {!editing && !(draft.has_uid && draft.uid) && (
           <button
             className="uid-box uid-missing"
             onClick={handleUidClick}
@@ -692,9 +768,19 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
             {!uidBusy && <span className="uid-icon">＋</span>}
           </button>
         )}
-        {uidCopied && <span className="uid-note">Copied</span>}
-        {uidError && <span className="uid-note error">{uidError}</span>}
-        {draft.file_path && (
+        {!editing && (uidCopied || uidShortCopied) && <span className="uid-note">Copied</span>}
+        {!editing && uidError && <span className="uid-note error">{uidError}</span>}
+        {draft.file_path && !editing && (
+          <button
+            className={'uid-box vcard-box' + (vcardCopied ? ' copied' : '')}
+            onClick={handleVcardClick}
+            title={`${draft.file_path}\nClick to copy VCF path`}
+          >
+            <span className="vcard-path">vcf</span>
+            <span className="uid-icon">{vcardCopied ? '✓' : '⧉'}</span>
+          </button>
+        )}
+        {draft.file_path && editing && (
           <button
             className="uid-box vcard-box"
             onClick={openVcfMove}
@@ -705,12 +791,18 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
             <span className="uid-icon">↗</span>
           </button>
         )}
+        {editing && (
+          <>
+            <button className="btn sm primary" onClick={handleSave} disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
+            <button className="btn sm" onClick={() => { const c = graph.contactById.get(selected.personId); setDraft(c ? { ...c, categories: [...(c.categories || [])], private_fields: normalizePrivateFields(c.private_fields) } : null); setEditing(false) }}>Cancel</button>
+          </>
+        )}
         {!editing && (
           <button className="btn sm primary" onClick={() => setEditing(true)}>Edit</button>
         )}
       </div>
 
-      {vcfMoveOpen && (
+      {editing && vcfMoveOpen && (
         <div className="kv" style={{ marginBottom: 12 }}>
           <h4>Move VCF</h4>
           <div className="hint" style={{ marginBottom: 6, wordBreak: 'break-all' }}>{draft.file_path}</div>
@@ -855,11 +947,6 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
           <input className="edit-input" value={draft.url || ''} onChange={e => update('url', e.target.value)} />
 
           {attachmentsBlock}
-
-          <div className="btn-row" style={{ marginTop: 12 }}>
-            <button className="btn primary" onClick={handleSave} disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
-            <button className="btn" onClick={() => { const c = graph.contactById.get(selected.personId); setDraft(c ? { ...c, categories: [...(c.categories || [])], private_fields: normalizePrivateFields(c.private_fields) } : null); setEditing(false) }}>Cancel</button>
-          </div>
         </div>
       )}
 
@@ -869,6 +956,15 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
           {draft.phones?.length > 0 && (
             <div className="kv">
               <h4>Phone</h4>
+              <div className="line" style={{ marginBottom: 8 }}>
+                <input
+                  className="edit-input"
+                  style={{ flex: 1, minWidth: 0 }}
+                  value={callLogNote}
+                  onChange={e => setCallLogNote(e.target.value)}
+                  placeholder="regular status update"
+                />
+              </div>
               {draft.phones.map((p, i) => {
                 const k = String(i)
                 const msg = callMsg?.key === k ? callMsg : (smsMsg?.key === k ? smsMsg : null)

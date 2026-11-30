@@ -153,21 +153,10 @@ pub struct GraphData {
     pub edges: Vec<GraphEdge>,
 }
 
-struct ActiveRecording {
-    caller_child: std::process::Child,
-    mic_child: std::process::Child,
-    caller_temp: PathBuf,
-    mic_temp: PathBuf,
-    final_path: PathBuf,
-    uid: String,
-    started_at: u64,
-}
-
 struct AppState {
     start: PathBuf,
     root: PathBuf,
     db: HashMap<String, Contact>,
-    recording: Option<ActiveRecording>,
     dist_dir: Option<PathBuf>,
 }
 
@@ -2071,7 +2060,6 @@ async fn main() {
         start: start.clone(),
         root: start.clone(),
         db: load_all(&start, &start),
-        recording: None,
         dist_dir,
     }));
     let state_clone = state.clone();
@@ -2144,10 +2132,6 @@ fn active_bluez_output_node() -> Option<String> {
     let out = std::process::Command::new("pw-link").args(["-i"]).output().ok()?;
     if !out.status.success() { return None; }
     parse_bluez_output_node(&String::from_utf8_lossy(&out.stdout))
-}
-
-fn caller_monitor_target(default_sink: &str) -> String {
-    format!("{}.monitor", default_sink.trim())
 }
 
 fn select_mic_source(default_source: &str, sources: &[String]) -> Option<String> {
@@ -2266,245 +2250,6 @@ fn start_hfp_uplink_monitor() {
     });
 }
 
-fn recording_timestamp() -> String {
-    if let Ok(out) = std::process::Command::new("date").args(["+%Y%m%d-%H%M%S"]).output() {
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !s.is_empty() { return s; }
-        }
-    }
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-        .to_string()
-}
-
-fn sanitize_phone_for_filename(phone: &str) -> String {
-    let mut out = String::with_capacity(phone.len());
-    for (i, ch) in phone.chars().enumerate() {
-        if ch == '+' && i == 0 { out.push(ch); }
-        else if ch.is_ascii_digit() { out.push(ch); }
-    }
-    out
-}
-
-fn sanitize_device_name_for_filename(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    let mut last_us = false;
-    for ch in name.chars() {
-        let ok = ch.is_ascii_alphanumeric() || ch == '.' || ch == '-' || ch == '_';
-        let c = if ok { ch } else { '_' };
-        if c == '_' {
-            if !last_us { out.push('_'); }
-            last_us = true;
-        } else {
-            out.push(c);
-            last_us = false;
-        }
-    }
-    let trimmed = out.trim_matches('_').to_string();
-    if trimmed.is_empty() { "device".to_string() } else { trimmed.chars().take(80).collect() }
-}
-
-fn unique_path(dir: &Path, filename: &str) -> PathBuf {
-    let p = dir.join(filename);
-    if !p.exists() { return p; }
-    let stem = Path::new(filename).file_stem().and_then(|s| s.to_str()).unwrap_or("recording");
-    let ext = Path::new(filename).extension().and_then(|s| s.to_str()).unwrap_or("m4a");
-    for i in 1..1000 {
-        let cand = dir.join(format!("{}-{}.{}", stem, i, ext));
-        if !cand.exists() { return cand; }
-    }
-    dir.join(format!("{}-{}.{}", stem, std::process::id(), ext))
-}
-
-fn recording_filename(phone: &str, action: &str, sink_name: &str, source_name: &str, ts: &str) -> String {
-    let action = if action == "answer" { "answer" } else { "call" };
-    let sink = sanitize_device_name_for_filename(sink_name);
-    let source = sanitize_device_name_for_filename(source_name);
-    let phone_part = sanitize_phone_for_filename(phone);
-    if phone_part.is_empty() {
-        format!("{}_{}_{}_{}.m4a", action, sink, source, ts)
-    } else {
-        format!("{}_{}_{}_{}_{}.m4a", phone_part, action, sink, source, ts)
-    }
-}
-
-fn start_call_recording(state: &State, uid: &str, phone: &str, action: &str) -> serde_json::Value {
-    let mut bt_node: Option<String> = active_bluez_output_node();
-    if bt_node.is_none() {
-        for _ in 0..20 {
-            std::thread::sleep(std::time::Duration::from_millis(500));
-            bt_node = active_bluez_output_node();
-            if bt_node.is_some() { break; }
-        }
-    }
-    let Some(bt_node) = bt_node else {
-        return serde_json::json!({
-            "status": "failed",
-            "message": "No active bluez_output.<MAC>.<n> node found after waiting 10s; recording not started"
-        });
-    };
-
-    let Some(sink) = pactl_default("get-default-sink") else {
-        return serde_json::json!({ "status": "failed", "message": "No default sink available for recording" });
-    };
-    let caller_target = caller_monitor_target(&sink);
-
-    let default_source = pactl_default("get-default-source").unwrap_or_default();
-    let source_names: Vec<String> = pactl_json(&["-f", "json", "list", "sources"])
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|s| json_str(&s, "name"))
-        .filter(|n| !n.trim().is_empty())
-        .collect();
-    let Some(mic_target) = select_mic_source(&default_source, &source_names) else {
-        return serde_json::json!({ "status": "failed", "message": "No suitable non-bluez microphone source found; recording not started" });
-    };
-
-    let base = { state.lock().unwrap().start.clone() };
-    let dir = if uid.trim().is_empty() {
-        base.join("attachments")
-    } else {
-        person_attachments_dir(&base, uid)
-    };
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        return serde_json::json!({ "status": "failed", "message": format!("attachment dir failed: {}", e) });
-    }
-
-    let ts = recording_timestamp();
-    let filename = recording_filename(phone, action, &caller_target, &mic_target, &ts);
-    let final_path = unique_path(&dir, &filename);
-    let final_name = final_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(filename);
-    let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-    let pid = std::process::id();
-    let caller_temp = std::env::temp_dir().join(format!("kingraph-rec-{}-{}-caller.wav", pid, epoch));
-    let mic_temp = std::env::temp_dir().join(format!("kingraph-rec-{}-{}-mic.wav", pid, epoch));
-
-    // Stop any existing recording first.
-    let _ = stop_call_recording(state);
-
-    let caller_child = match std::process::Command::new("pw-record")
-        .args(["--target", &caller_target, "--rate", "48000", "--channels", "1"])
-        .arg(&caller_temp)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn() {
-        Ok(c) => c,
-        Err(e) => return serde_json::json!({ "status": "failed", "message": format!("pw-record caller start failed: {}", e) }),
-    };
-
-    let mic_child = match std::process::Command::new("pw-record")
-        .args(["--target", &mic_target, "--rate", "48000", "--channels", "1"])
-        .arg(&mic_temp)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = std::process::Command::new("kill").args(["-INT", &caller_child.id().to_string()]).status();
-            let mut c = caller_child;
-            let _ = c.kill();
-            let _ = c.wait();
-            let _ = std::fs::remove_file(&caller_temp);
-            return serde_json::json!({ "status": "failed", "message": format!("pw-record mic start failed: {}", e) });
-        }
-    };
-
-    let mut st = state.lock().unwrap();
-    st.recording = Some(ActiveRecording {
-        caller_child,
-        mic_child,
-        caller_temp,
-        mic_temp,
-        final_path,
-        uid: uid.to_string(),
-        started_at: epoch,
-    });
-    serde_json::json!({
-        "status": "started",
-        "file": final_name,
-        "files": [final_name],
-        "caller": caller_target,
-        "mic": mic_target,
-        "bt_node": bt_node,
-        "action": action,
-    })
-}
-
-fn stop_child_gracefully(child: &mut std::process::Child) {
-    let pid = child.id();
-    let _ = std::process::Command::new("kill").args(["-INT", &pid.to_string()]).status();
-    let mut exited = false;
-    for _ in 0..50 {
-        match child.try_wait() {
-            Ok(Some(_)) => { exited = true; break; }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
-            Err(_) => break,
-        }
-    }
-    if !exited {
-        let _ = child.kill();
-    }
-    let _ = child.wait();
-}
-
-fn stop_call_recording(state: &State) -> serde_json::Value {
-    let rec = { state.lock().unwrap().recording.take() };
-    let Some(mut rec) = rec else {
-        return serde_json::json!({ "status": "none" });
-    };
-
-    stop_child_gracefully(&mut rec.caller_child);
-    stop_child_gracefully(&mut rec.mic_child);
-
-    if !rec.caller_temp.is_file() || !rec.mic_temp.is_file() {
-        let _ = std::fs::remove_file(&rec.caller_temp);
-        let _ = std::fs::remove_file(&rec.mic_temp);
-        return serde_json::json!({ "status": "failed", "message": "recording wav files not created; nothing saved", "uid": rec.uid });
-    }
-    if let Some(parent) = rec.final_path.parent() { let _ = std::fs::create_dir_all(parent); }
-
-    let mux = std::process::Command::new("ffmpeg")
-        .args([
-            "-nostdin", "-y", "-loglevel", "error",
-            "-i",
-        ])
-        .arg(&rec.caller_temp)
-        .args(["-i"])
-        .arg(&rec.mic_temp)
-        .args(["-map", "0:a", "-map", "1:a", "-c:a", "aac", "-b:a", "128k"])
-        .arg(&rec.final_path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .output();
-
-    let _ = std::fs::remove_file(&rec.caller_temp);
-    let _ = std::fs::remove_file(&rec.mic_temp);
-
-    match mux {
-        Ok(out) if out.status.success() && rec.final_path.is_file() => {
-            let name = rec.final_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            serde_json::json!({ "status": "saved", "file": name.clone(), "files": [name], "uid": rec.uid })
-        }
-        Ok(out) => {
-            let _ = std::fs::remove_file(&rec.final_path);
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let msg = if stderr.is_empty() { "ffmpeg mux failed; nothing saved".to_string() } else { format!("ffmpeg mux failed; nothing saved: {}", stderr) };
-            serde_json::json!({ "status": "failed", "message": msg, "uid": rec.uid })
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&rec.final_path);
-            serde_json::json!({ "status": "failed", "message": format!("ffmpeg mux failed to start; nothing saved: {}", e), "uid": rec.uid })
-        }
-    }
-}
-
 fn adb_shell(args: &[&str]) -> Result<std::process::Output, std::io::Error> {
     let mut cmd = std::process::Command::new("adb");
     cmd.arg("shell");
@@ -2526,6 +2271,15 @@ fn parse_call_state(dumpsys: &str) -> Option<i32> {
     if states.iter().any(|s| *s == 1) { return Some(1); }
     if states.iter().any(|s| *s == 2) { return Some(2); }
     states.into_iter().next()
+}
+
+fn sanitize_phone_for_filename(phone: &str) -> String {
+    let mut out = String::with_capacity(phone.len());
+    for (i, ch) in phone.chars().enumerate() {
+        if ch == '+' && i == 0 { out.push(ch); }
+        else if ch.is_ascii_digit() { out.push(ch); }
+    }
+    out
 }
 
 fn parse_incoming_number(dumpsys: &str) -> Option<String> {
@@ -2615,13 +2369,7 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
             .output();
         match output {
             Ok(out) if out.status.success() => {
-                let contact_id = if !payload.contact_id.trim().is_empty() { payload.contact_id.trim().to_string() } else { payload.uid.trim().to_string() };
-                let recording = if !contact_id.is_empty() {
-                    start_call_recording(&state, &contact_id, &phone, "call")
-                } else {
-                    serde_json::json!({ "status": "skipped_no_contact" })
-                };
-                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": true, "phone": phone, "recording": recording })));
+                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": true, "phone": phone })));
             }
             Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -2643,9 +2391,7 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
             .output();
         match output {
             Ok(out) if out.status.success() => {
-                // Answered call: no phone number known, save to vault attachments root.
-                let recording = start_call_recording(&state, "", "", "answer");
-                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": true, "recording": recording })));
+                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": true })));
             }
             Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -2757,35 +2503,32 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
             })));
         }
 
-        let recording = start_call_recording(&state, &rec_uid, &rec_phone, &action);
         return Ok(json_response(StatusCode::OK, &serde_json::json!({
             "ok": true,
             "action": action,
             "callState": call_state,
             "phone": phone,
             "incomingNumber": incoming_number,
-            "recording": recording,
         })));
     }
 
     // POST /api/adb/end-call
     if method == Method::POST && path == "/api/adb/end-call" {
-        let recording = stop_call_recording(&state);
         let output = std::process::Command::new("adb")
             .args(["shell", "input", "keyevent", "KEYCODE_ENDCALL"])
             .output();
         match output {
             Ok(out) if out.status.success() => {
-                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": true, "recording": recording })));
+                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": true })));
             }
             Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 let msg = if !stderr.is_empty() { stderr } else { stdout };
-                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": false, "error": format!("adb end-call failed: {}", msg), "recording": recording })));
+                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": false, "error": format!("adb end-call failed: {}", msg) })));
             }
             Err(e) => {
-                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": false, "error": format!("adb failed: {}", e), "recording": recording })));
+                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": false, "error": format!("adb failed: {}", e) })));
             }
         }
     }
@@ -4173,14 +3916,5 @@ mod call_recording_tests {
         assert_eq!(pick.as_deref(), Some("alsa_input.pci.analog-stereo"));
     }
 
-    #[test]
-    fn caller_monitor_target_uses_default_sink_monitor() {
-        assert_eq!(caller_monitor_target("alsa_output.pci.analog-stereo"), "alsa_output.pci.analog-stereo.monitor");
-    }
 
-    #[test]
-    fn recording_filename_uses_single_m4a() {
-        let name = recording_filename("+86138 555 0100", "call", "sink.monitor", "alsa_input.pci", "20261126-153000");
-        assert_eq!(name, "+861385550100_call_sink.monitor_alsa_input.pci_20261126-153000.m4a");
-    }
 }
