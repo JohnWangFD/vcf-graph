@@ -1545,9 +1545,50 @@ fn compute_layout(db: &HashMap<String, Contact>) -> HashMap<String, Position> {
             comm_radius.insert(*cid, r);
         }
 
-        // ---- Shelf-pack clusters (large first), centered on the origin ----
-        let mut order: Vec<(usize, f64)> = comm_radius.iter().map(|(&c, &r)| (c, r)).collect();
-        order.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        // ---- Shelf-pack clusters, keeping related clusters adjacent ----
+        let mut affinity: HashMap<(usize, usize), f64> = HashMap::new();
+        for &(a, b, w, _hier) in &cat_edges {
+            let ca = cat_communities[a];
+            let cb = cat_communities[b];
+            if ca == cb { continue; }
+            let key = if ca < cb { (ca, cb) } else { (cb, ca) };
+            *affinity.entry(key).or_insert(0.0) += w;
+        }
+        let mut remaining: Vec<(usize, f64)> = comm_radius.iter().map(|(&c, &r)| (c, r)).collect();
+        remaining.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
+        let mut order: Vec<(usize, f64)> = Vec::with_capacity(remaining.len());
+        if let Some(first) = remaining.first().cloned() {
+            remaining.remove(0);
+            order.push(first);
+            while !remaining.is_empty() {
+                let placed_ids: Vec<usize> = order.iter().map(|(c, _)| *c).collect();
+                let last = order.last().map(|(c, _)| *c).unwrap();
+                let mut best_i = 0usize;
+                let mut best_score = -1.0f64;
+                let mut best_last = -1.0f64;
+                let mut best_r = -1.0f64;
+                for (i, (cid, r)) in remaining.iter().enumerate() {
+                    let mut score = 0.0f64;
+                    for &p in &placed_ids {
+                        let key = if *cid < p { (*cid, p) } else { (p, *cid) };
+                        score += affinity.get(&key).copied().unwrap_or(0.0);
+                    }
+                    let last_key = if *cid < last { (*cid, last) } else { (last, *cid) };
+                    let last_score = affinity.get(&last_key).copied().unwrap_or(0.0);
+                    if score > best_score
+                        || (score == best_score && last_score > best_last)
+                        || (score == best_score && last_score == best_last && *r > best_r)
+                        || (score == best_score && last_score == best_last && *r == best_r && *cid < remaining[best_i].0)
+                    {
+                        best_score = score;
+                        best_last = last_score;
+                        best_r = *r;
+                        best_i = i;
+                    }
+                }
+                order.push(remaining.remove(best_i));
+            }
+        }
         let cluster_gap = 90.0;
         let total_area: f64 = order.iter().map(|(_, r)| (2.0 * r + cluster_gap).powi(2)).sum();
         let row_w = (total_area.sqrt() * 1.15).max(800.0);
@@ -1718,7 +1759,7 @@ fn compute_layout(db: &HashMap<String, Contact>) -> HashMap<String, Position> {
                 if !is_cat[i] { continue; }
                 let Some((ax, ay)) = cat_anchor[i] else { continue };
                 let Some(p) = placed[i].clone() else { continue };
-                if let Some(q) = placed[i].as_mut() { q.x += (ax - p.x) * 0.002; q.y += (ay - p.y) * 0.002; }
+                if let Some(q) = placed[i].as_mut() { q.x += (ax - p.x) * 0.0008; q.y += (ay - p.y) * 0.0008; }
             }
         }
 
