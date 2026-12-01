@@ -1008,23 +1008,6 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
           <label>Role</label>
           <input className="edit-input" value={draft.role || ''} onChange={e => update('role', e.target.value)} />
 
-          <label>Owned Companies</label>
-          <input
-            className="edit-input"
-            placeholder="Acme Inc; Beta LLC"
-            value={normalizePrivateFields(draft.private_fields).find(f => f.key === 'X-OWNED-COMPANIES')?.value || ''}
-            onChange={e => {
-              const value = e.target.value
-              setDraft(d => {
-                const list = normalizePrivateFields(d.private_fields)
-                const idx = list.findIndex(x => x.key === 'X-OWNED-COMPANIES')
-                if (idx >= 0) list[idx] = { ...list[idx], value }
-                else list.push({ key: 'X-OWNED-COMPANIES', value })
-                return { ...d, private_fields: list }
-              })
-            }}
-          />
-
           <label>Private fields</label>
           {normalizePrivateFields(draft.private_fields)
             .filter(f => !PHONETIC_PRIVATE_FIELDS.some(([k]) => k === f.key) && f.key !== 'X-OWNED-COMPANIES')
@@ -1046,6 +1029,23 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
               />
             </div>
           ))}
+
+          <label>Owned Companies</label>
+          <input
+            className="edit-input"
+            placeholder="Acme Inc; Beta LLC"
+            value={normalizePrivateFields(draft.private_fields).find(f => f.key === 'X-OWNED-COMPANIES')?.value || ''}
+            onChange={e => {
+              const value = e.target.value
+              setDraft(d => {
+                const list = normalizePrivateFields(d.private_fields)
+                const idx = list.findIndex(x => x.key === 'X-OWNED-COMPANIES')
+                if (idx >= 0) list[idx] = { ...list[idx], value }
+                else list.push({ key: 'X-OWNED-COMPANIES', value })
+                return { ...d, private_fields: list }
+              })
+            }}
+          />
 
           <label>URL</label>
           <input className="edit-input" value={draft.url || ''} onChange={e => update('url', e.target.value)} />

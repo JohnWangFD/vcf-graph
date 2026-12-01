@@ -5,7 +5,7 @@ import GraphView from './components/GraphView.jsx'
 import Sidebar from './components/Sidebar.jsx'
 import DetailPanel from './components/DetailPanel.jsx'
 
-const EMPTY_FILTERS = { hiddenCategories: [], collapseCategories: false, requireAllCategoriesVisible: false }
+const EMPTY_FILTERS = { hiddenCategories: [], collapseCategories: false, requireAllCategoriesVisible: false, onlyOwnedCompanies: false }
 
 export default function App () {
   const [contacts, setContacts] = useState([])
@@ -135,6 +135,7 @@ export default function App () {
 
   const setCollapse = v => setFilters(f => ({ ...f, collapseCategories: v }))
   const setRequireAllCategoriesVisible = v => setFilters(f => ({ ...f, requireAllCategoriesVisible: v }))
+  const setOnlyOwnedCompanies = v => setFilters(f => ({ ...f, onlyOwnedCompanies: v }))
 
   const focusPerson = contact => {
     if (!contact) return
@@ -303,6 +304,7 @@ export default function App () {
         onEnableAllCategories={enableAllCategories}
         onCollapseChange={setCollapse}
         onRequireAllCategoriesVisibleChange={setRequireAllCategoriesVisible}
+        onOnlyOwnedCompaniesChange={setOnlyOwnedCompanies}
         search={search}
         onSearchChange={setSearch}
         showHiddenVcfs={showHiddenVcfs}

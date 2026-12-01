@@ -173,7 +173,8 @@ export function buildGraph (contacts) {
       org: c.org || '',
       title: c.title || '',
       nickname: c.nickname || '',
-      categories: c.categories || []
+      categories: c.categories || [],
+      hasOwnedCompanies: !!((c.private_fields || []).find(f => String(f.key || '').toUpperCase() === 'X-OWNED-COMPANIES' && String(f.value || '').trim()))
     }
     nodes.push(data)
     elements.push({ data: { ...data } })

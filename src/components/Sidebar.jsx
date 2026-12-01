@@ -5,7 +5,7 @@ import { extractUpcomingTodos } from '../lib/todoNote.js'
 
 export default function Sidebar ({
   stats, categories, filters,
-  onToggleCategory, onDisableAllCategories, onEnableAllCategories, onCollapseChange, onRequireAllCategoriesVisibleChange,
+  onToggleCategory, onDisableAllCategories, onEnableAllCategories, onCollapseChange, onRequireAllCategoriesVisibleChange, onOnlyOwnedCompaniesChange,
   search, onSearchChange,
   showHiddenVcfs, onToggleShowHiddenVcfs,
   onRelayout, onFit, onReload, onCreateContact, folders, onSelectFolder, hasData, error, loading,
@@ -49,6 +49,14 @@ export default function Sidebar ({
     }
     return (contacts || []).filter(match).slice(0, 8)
   }, [contacts, search])
+
+  const visibleCategories = useMemo(() => {
+    const ownedIds = new Set((contacts || [])
+      .filter(c => (c.private_fields || []).some(f => String(f.key || '').toUpperCase() === 'X-OWNED-COMPANIES' && String(f.value || '').trim()))
+      .map(c => c.uid || c.id))
+    const list = (categories || []).filter(c => !filters?.onlyOwnedCompanies || (c.members || []).some(mid => ownedIds.has(mid)))
+    return [...list].sort((a, b) => (a.fullPath || a.fullName || a.name || '').localeCompare(b.fullPath || b.fullName || b.name || '', undefined, { sensitivity: 'base' }))
+  }, [categories, contacts, filters?.onlyOwnedCompanies])
 
   const resetNew = () => {
     setNewOpen(false)
@@ -254,18 +262,26 @@ export default function Sidebar ({
           />
           Show person when all categories show
         </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={!!filters.onlyOwnedCompanies}
+            onChange={e => onOnlyOwnedCompaniesChange(e.target.checked)}
+          />
+          Only contacts with owned companies
+        </label>
       </section>
 
       <section>
         <div className="section-head nowrap">
-          <h2>Categories <span className="soft">({categories.length})</span></h2>
+          <h2>Categories <span className="soft">({visibleCategories.length})</span></h2>
           <div className="btn-row">
-            <button className="btn sm" onClick={onDisableAllCategories} disabled={!categories.length || filters.hiddenCategories.length === categories.length}>Disable all</button>
+            <button className="btn sm" onClick={onDisableAllCategories} disabled={!visibleCategories.length || filters.hiddenCategories.length === categories.length}>Disable all</button>
             <button className="btn sm" onClick={onEnableAllCategories} disabled={!filters.hiddenCategories.length}>Enable all</button>
           </div>
         </div>
         <div className="chip-row">
-          {[...categories].sort((a, b) => (a.fullPath || a.fullName || a.name || '').localeCompare(b.fullPath || b.fullName || b.name || '', undefined, { sensitivity: 'base' })).map(c => (
+          {visibleCategories.map(c => (
             <button
               key={c.id}
               className={'chip' + (filters.hiddenCategories.includes(c.id) ? ' off' : '')}

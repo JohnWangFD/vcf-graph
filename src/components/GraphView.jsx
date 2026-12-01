@@ -310,6 +310,11 @@ export default function GraphView({
       if (isCategoryKind(attr.kind)) {
         let cur = id
         while (cur && g.nodes.has(cur)) { if (hiddenCats.has(cur)) return false; cur = g.nodes.get(cur).parent }
+        if (f.onlyOwnedCompanies) {
+          const members = attr.members || []
+          const hasOwned = members.some(mid => g.nodes.get('p:' + mid)?.hasOwnedCompanies)
+          if (!hasOwned) return false
+        }
         return true
       }
       const tags = attr.tags || []
@@ -319,6 +324,7 @@ export default function GraphView({
       if (tagHidden) return false
       const onlyUncategorized = tags.length === 1 && tags[0] === 'cat:__uncategorized__'
       if (collapse && tags.length && !onlyUncategorized) return false
+      if (f.onlyOwnedCompanies && !attr.hasOwnedCompanies) return false
       return true
     }
 
