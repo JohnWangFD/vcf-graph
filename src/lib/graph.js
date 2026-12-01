@@ -1,3 +1,5 @@
+import { categoryUuid } from './md5.js'
+
 // Builds the person / (sub)category graph model from parsed contacts (cytoscape format).
 // Categories may be dot-separated paths: "sport.combat.judo"
 //   -> level1 "sport" (big circle, parent)
@@ -110,11 +112,41 @@ export function buildGraph (contacts) {
   assignCategoryColors(cats)
   if (cats.has(UNCATEGORIZED_ID)) cats.get(UNCATEGORIZED_ID).color = '#94a3b8'
 
+  const rawPathOf = (cn) => cn.id.startsWith('cat:') ? cn.id.slice(4)
+    : cn.id.startsWith('sub2:') ? cn.id.slice(5)
+    : cn.id.startsWith('sub:') ? cn.id.slice(4)
+    : cn.name
+  for (const cn of cats.values()) {
+    cn.fullPath = rawPathOf(cn)
+    cn.fullName = cn.fullPath
+    cn.categoryUuid = categoryUuid(cn.fullPath)
+  }
+  const ownMembers = new Map([...cats.values()].map(c => [c.id, [...(c.members || [])]]))
+  for (const cn of cats.values()) {
+    const seen = new Set()
+    const agg = []
+    for (const other of cats.values()) {
+      const op = other.fullPath
+      const isDescendant = op === cn.fullPath || op.startsWith(cn.fullPath + '.')
+      if (!isDescendant) continue
+      for (const m of (ownMembers.get(other.id) || [])) {
+        const mid = m.uid || m.id
+        if (!mid || seen.has(mid)) continue
+        seen.add(mid)
+        agg.push(m)
+      }
+    }
+    cn.members = agg
+  }
+
   for (const cn of cats.values()) {
     const data = {
       id: cn.id,
       label: cn.members.length > 1 ? `${cn.name} (${cn.members.length})` : cn.name,
       name: cn.name,
+      fullName: cn.fullName,
+      fullPath: cn.fullPath,
+      categoryUuid: cn.categoryUuid,
       kind: cn.kind,
       color: cn.color,
       level: cn.level,

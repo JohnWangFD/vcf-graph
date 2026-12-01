@@ -30,13 +30,52 @@ export function appendToLog(existing, addition) {
   return base + sep + add
 }
 
+function dateToIsoWeek(dateLike) {
+  const d = new Date(Date.UTC(
+    dateLike.getUTCFullYear ? dateLike.getUTCFullYear() : dateLike.getFullYear(),
+    dateLike.getUTCMonth ? dateLike.getUTCMonth() : dateLike.getMonth(),
+    dateLike.getUTCDate ? dateLike.getUTCDate() : dateLike.getDate()
+  ))
+  const day = d.getUTCDay() || 7
+  d.setUTCDate(d.getUTCDate() + 4 - day)
+  const isoYear = d.getUTCFullYear()
+  const yearStart = new Date(Date.UTC(isoYear, 0, 1))
+  const week = Math.ceil((((d - yearStart) / 86400000) + 1) / 7)
+  return { year: isoYear, week, day }
+}
+
+function isoWeekToDate(year, week, day) {
+  if (!(week >= 1 && week <= 53 && day >= 1 && day <= 7)) return null
+  const jan4 = new Date(Date.UTC(year, 0, 4))
+  const jan4Day = jan4.getUTCDay() || 7
+  const mondayW1 = new Date(Date.UTC(year, 0, 4 - (jan4Day - 1)))
+  const dt = new Date(Date.UTC(mondayW1.getUTCFullYear(), mondayW1.getUTCMonth(), mondayW1.getUTCDate() + (week - 1) * 7 + (day - 1)))
+  const iso = dateToIsoWeek(dt)
+  if (!iso || iso.year !== year || iso.week !== week || iso.day !== day) return null
+  return { year: dt.getUTCFullYear(), month: dt.getUTCMonth() + 1, day: dt.getUTCDate() }
+}
+
 function parseTodoDate(line) {
-  const m = String(line || '').match(/^\s*-\s*\[\s?\]\s+(\d{4}-\d{2}-\d{2}|\d{8}|\d{4}\/\d{2}\/\d{2})(?:[ T](\d{2}:\d{2}))?/)
+  const m = String(line || '').match(/^\s*-\s*\[\s?\]\s+(\d{4}-\d{2}-\d{2}|\d{8}|\d{4}\/\d{2}\/\d{2}|\d{4}-[Ww]\d{2}-[1-7]|\d{4}[Ww]\d{2}[1-7])(?:[ T](\d{2}:\d{2}))?/)
   if (!m) return null
   const raw = m[1]
   let y, mo, d
-  if (/^\d{8}$/.test(raw)) { y = +raw.slice(0, 4); mo = +raw.slice(4, 6); d = +raw.slice(6, 8) }
-  else { const parts = raw.split(/[-/]/); y = +parts[0]; mo = +parts[1]; d = +parts[2] }
+  if (/^\d{4}[Ww]\d{2}[1-7]$/.test(raw)) {
+    const wm = raw.match(/^(\d{4})[Ww](\d{2})([1-7])$/)
+    const conv = isoWeekToDate(+wm[1], +wm[2], +wm[3])
+    if (!conv) return null
+    y = conv.year; mo = conv.month; d = conv.day
+  } else if (/^\d{4}-[Ww]\d{2}-[1-7]$/.test(raw)) {
+    const wm = raw.match(/^(\d{4})-[Ww](\d{2})-([1-7])$/)
+    const conv = isoWeekToDate(+wm[1], +wm[2], +wm[3])
+    if (!conv) return null
+    y = conv.year; mo = conv.month; d = conv.day
+  } else if (/^\d{8}$/.test(raw)) {
+    y = +raw.slice(0, 4); mo = +raw.slice(4, 6); d = +raw.slice(6, 8)
+  } else {
+    const parts = raw.split(/[-/]/)
+    y = +parts[0]; mo = +parts[1]; d = +parts[2]
+  }
   const dt = new Date(y, mo - 1, d)
   if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null
   return { year: y, month: mo, day: d, time: m[2] || '', key: `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}` }

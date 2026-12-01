@@ -45,6 +45,8 @@ pub struct CompactContact {
     pub addresses: Vec<Address>,
     #[serde(default)]
     pub private_fields: Vec<PrivateField>,
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,6 +101,8 @@ pub struct Contact {
     // raw preserved for photo serving
     pub photo_b64: Option<String>,
     pub photo_type: Option<String>,
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 /// Minimal payload for creating a card from the "+ New" row.
@@ -423,6 +427,7 @@ fn parse_vcard(path: &PathBuf) -> Option<Contact> {
     let photo_url = photo_url_for(&uid, photo_b64.as_ref());
     let (first_name, last_name) = name_parts_from_n_and_fn(&n, &fn_name);
 
+    let hidden = path.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with('.')).unwrap_or(false);
     Some(Contact {
         id: uid.clone(),
         uid,
@@ -451,6 +456,7 @@ fn parse_vcard(path: &PathBuf) -> Option<Contact> {
         extras,
         photo_b64,
         photo_type,
+        hidden,
     })
 }
 
@@ -784,9 +790,10 @@ fn load_all(scan_root: &Path, attachments_base: &Path) -> HashMap<String, Contac
     let mut map = HashMap::new();
     for entry in WalkDir::new(scan_root).into_iter().filter_map(|e| e.ok()) {
         let path = entry.path();
+        let is_hidden = path.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with('.')).unwrap_or(false);
         if path.extension().map(|e| e == "vcf").unwrap_or(false) {
             if let Some(c) = parse_vcard(&path.to_path_buf()) {
-                let c = migrate_legacy_uid(attachments_base, c);
+                let c = if is_hidden { c } else { migrate_legacy_uid(attachments_base, c) };
                 if map.contains_key(&c.uid) {
                     eprintln!("uid migration/load skipped (duplicate uid in scan): {}", c.uid);
                     continue;
@@ -859,6 +866,7 @@ fn new_contact_from (uid: String, file_path: PathBuf, p: &NewContact) -> Option<
         extras: Vec::new(),
         photo_b64: None,
         photo_type: None,
+        hidden: false,
     })
 }
 
@@ -1027,6 +1035,30 @@ fn attachments_root(base_dir: &Path) -> PathBuf {
 
 fn person_attachments_dir(base_dir: &Path, uid: &str) -> PathBuf {
     attachments_root(base_dir).join(uid)
+}
+
+fn is_safe_attachment_owner_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.len() != 36 { return false; }
+    for (i, b) in bytes.iter().enumerate() {
+        let ok = match i {
+            8 | 13 | 18 | 23 => *b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        };
+        if !ok { return false; }
+    }
+    true
+}
+
+fn resolve_attachment_owner(state: &State, id: &str) -> Option<(PathBuf, String)> {
+    let st = state.lock().unwrap();
+    if let Some(c) = st.db.get(id) {
+        return Some((st.start.clone(), c.uid.clone()));
+    }
+    if is_safe_attachment_owner_id(id) {
+        return Some((st.start.clone(), id.to_string()));
+    }
+    None
 }
 
 /// Validates a single attachment filename. Rejects path separators, traversal,
@@ -1908,6 +1940,7 @@ fn to_compact(c: &Contact) -> CompactContact {
         emails: c.emails.clone(),
         addresses: c.addresses.clone(),
         private_fields: c.private_fields.clone(),
+        hidden: c.hidden,
     }
 }
 
@@ -2623,6 +2656,101 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
         }
     }
 
+    // POST /api/adb/pull-screen-recording  { "contactId": "..." }
+    if method == Method::POST && path == "/api/adb/pull-screen-recording" {
+        let body_bytes = hyper::body::to_bytes(req.into_body()).await.unwrap_or_default();
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        #[derive(Deserialize)]
+        struct PullScreenRecordingRequest { #[serde(rename = "contactId")] contact_id: String }
+        let payload: PullScreenRecordingRequest = match serde_json::from_str(&body_str) {
+            Ok(v) => v,
+            Err(_) => return Ok(text_response(StatusCode::BAD_REQUEST, "bad json")),
+        };
+        let (start_dir, uid) = {
+            let st = state.lock().unwrap();
+            let Some(c) = st.db.get(&payload.contact_id) else {
+                return Ok(text_response(StatusCode::NOT_FOUND, "contact not found"));
+            };
+            if !c.has_uid || c.uid.trim().is_empty() {
+                return Ok(text_response(StatusCode::BAD_REQUEST, "contact has no UID"));
+            }
+            (st.start.clone(), c.uid.clone())
+        };
+
+        let remote_dir = "/sdcard/DCIM/Screen recordings/";
+        let ls_cmd = format!("ls -1t '{}'", remote_dir.replace('\'', "'\\''"));
+        let ls_out = std::process::Command::new("adb")
+            .args(["shell", &ls_cmd])
+            .output();
+        let name = match ls_out {
+            Ok(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                stdout
+                    .lines()
+                    .map(|l| l.trim().trim_end_matches('\r'))
+                    .find(|l| !l.is_empty() && *l != "." && *l != "..")
+                    .map(|l| l.to_string())
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let msg = if !stderr.is_empty() { stderr } else { stdout };
+                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": false, "error": format!("adb ls failed: {}", msg) })));
+            }
+            Err(e) => {
+                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": false, "error": format!("adb failed: {}", e) })));
+            }
+        };
+        let Some(name) = name else {
+            return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": false, "error": "no screen recording found" })));
+        };
+        let safe_name = match safe_attachment_name(&name) {
+            Ok(n) => n,
+            Err(e) => return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": false, "error": format!("invalid remote filename: {}", e) }))),
+        };
+        let att_dir = person_attachments_dir(&start_dir, &uid);
+        if let Err(e) = std::fs::create_dir_all(&att_dir) {
+            return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": false, "error": format!("attachment folder error: {}", e) })));
+        }
+        let att_dir_canon = match std::fs::canonicalize(&att_dir) {
+            Ok(p) => p,
+            Err(e) => return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": false, "error": format!("attachment folder error: {}", e) }))),
+        };
+
+        let dest_path = {
+            let base = PathBuf::from(&safe_name);
+            let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or(&safe_name).to_string();
+            let ext = base.extension().and_then(|s| s.to_str()).map(|s| format!(".{}", s)).unwrap_or_default();
+            let mut candidate = att_dir_canon.join(&safe_name);
+            let mut i = 1usize;
+            while candidate.exists() {
+                candidate = att_dir_canon.join(format!("{}-{}{}", stem, i, ext));
+                i += 1;
+                if i > 1000 { break; }
+            }
+            candidate
+        };
+        let remote_path = format!("{}{}", remote_dir, name.trim_end_matches('\r'));
+        let pull_out = std::process::Command::new("adb")
+            .args(["pull", &remote_path, &dest_path.to_string_lossy()])
+            .output();
+        match pull_out {
+            Ok(out) if out.status.success() => {
+                let saved_name = dest_path.file_name().and_then(|s| s.to_str()).unwrap_or(&safe_name).to_string();
+                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": true, "name": saved_name, "path": dest_path.to_string_lossy() })));
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let msg = if !stderr.is_empty() { stderr } else { stdout };
+                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": false, "error": format!("adb pull failed: {}", msg) })));
+            }
+            Err(e) => {
+                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": false, "error": format!("adb failed: {}", e) })));
+            }
+        }
+    }
+
     // POST /api/adb/sms  { "phone": "+8613...", "message": "..." }
     if method == Method::POST && path == "/api/adb/sms" {
         let body_bytes = hyper::body::to_bytes(req.into_body()).await.unwrap_or_default();
@@ -2744,17 +2872,18 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
     // GET /api/contacts?compact=1&offset=0&limit=1000
     if method == Method::GET && path == "/api/contacts" {
         let compact = parse_query_param(&query, "compact").as_deref() == Some("1");
+        let include_hidden = parse_query_param(&query, "includeHidden").as_deref() == Some("1");
         let offset = parse_query_param(&query, "offset").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         let limit = parse_query_param(&query, "limit").and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
         let st = state.lock().unwrap();
         if compact {
-            let mut list: Vec<CompactContact> = st.db.values().map(to_compact).collect();
+            let mut list: Vec<CompactContact> = st.db.values().filter(|c| include_hidden || !c.hidden).map(to_compact).collect();
             list.sort_by(|a, b| a.name.cmp(&b.name));
             let end = (offset + limit).min(list.len());
             let slice = if offset < list.len() { list[offset..end].to_vec() } else { Vec::new() };
             return Ok(json_response(StatusCode::OK, &slice));
         } else {
-            let mut list: Vec<Contact> = st.db.values().cloned().collect();
+            let mut list: Vec<Contact> = st.db.values().filter(|c| include_hidden || !c.hidden).cloned().collect();
             list.sort_by(|a, b| a.name.cmp(&b.name));
             let end = (offset + limit).min(list.len());
             let slice = if offset < list.len() { list[offset..end].to_vec() } else { Vec::new() };
@@ -2819,11 +2948,13 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
         let q_raw = query.as_deref().unwrap_or("");
         let q_raw = q_raw.strip_prefix("q=").unwrap_or(q_raw);
         let q = q_raw.to_lowercase();
+        let include_hidden = parse_query_param(&query, "includeHidden").as_deref() == Some("1");
         let q_terms: Vec<String> = q.split_whitespace().filter(|t| !t.is_empty()).map(|t| t.to_string()).collect();
         let norm_phone = |s: &str| s.chars().filter(|c| c.is_ascii_digit() || *c == '+').collect::<String>();
         let q_phone = norm_phone(&q);
         let st = state.lock().unwrap();
         let results: Vec<&Contact> = st.db.values().filter(|c| {
+            if !include_hidden && c.hidden { return false; }
             if q.is_empty() { return true; }
             let base_match = c.name.to_lowercase().contains(&q)
                 || c.nickname.to_lowercase().contains(&q)
@@ -3075,14 +3206,90 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
             return Ok(json_response(StatusCode::OK, &updated));
         }
 
+        // POST /api/contacts/:id/hide-vcf
+        if method == Method::POST && rest.ends_with("/hide-vcf") && rest.len() > "/hide-vcf".len() {
+            let id = urldecode(rest[..rest.len() - "/hide-vcf".len()].trim_end_matches('/'));
+            let (start, existing) = {
+                let st = state.lock().unwrap();
+                let Some(c) = st.db.get(&id) else { return Ok(not_found()); };
+                (st.start.clone(), c.clone())
+            };
+            let old_path = PathBuf::from(&existing.file_path);
+            if !old_path.is_file() {
+                return Ok(text_response(StatusCode::NOT_FOUND, "vcf file not found"));
+            }
+            let start_canon = std::fs::canonicalize(&start).unwrap_or_else(|_| start.clone());
+            let old_canon = std::fs::canonicalize(&old_path).unwrap_or_else(|_| old_path.clone());
+            if !old_canon.starts_with(&start_canon) {
+                return Ok(text_response(StatusCode::FORBIDDEN, "vcf outside vault"));
+            }
+            let file_name = old_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            if file_name.is_empty() {
+                return Ok(text_response(StatusCode::BAD_REQUEST, "invalid vcf filename"));
+            }
+            let hidden_name = if file_name.starts_with('.') { file_name.clone() } else { format!(".{}", file_name) };
+            let hidden_path = old_path.with_file_name(&hidden_name);
+            if hidden_path.exists() {
+                return Ok(text_response(StatusCode::CONFLICT, "hidden vcf already exists"));
+            }
+            if let Err(e) = std::fs::rename(&old_path, &hidden_path) {
+                return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("hide failed: {}", e)));
+            }
+            let Some(updated) = parse_vcard(&hidden_path) else {
+                let _ = std::fs::rename(&hidden_path, &old_path);
+                return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, "reparse error after hide"));
+            };
+            let mut st = state.lock().unwrap();
+            st.db.remove(&id);
+            st.db.remove(&existing.uid);
+            st.db.insert(updated.uid.clone(), updated.clone());
+            return Ok(json_response(StatusCode::OK, &updated));
+        }
+
+        // POST /api/contacts/:id/unhide-vcf
+        if method == Method::POST && rest.ends_with("/unhide-vcf") && rest.len() > "/unhide-vcf".len() {
+            let id = urldecode(rest[..rest.len() - "/unhide-vcf".len()].trim_end_matches('/'));
+            let (start, existing) = {
+                let st = state.lock().unwrap();
+                let Some(c) = st.db.get(&id) else { return Ok(not_found()); };
+                (st.start.clone(), c.clone())
+            };
+            let old_path = PathBuf::from(&existing.file_path);
+            if !old_path.is_file() {
+                return Ok(text_response(StatusCode::NOT_FOUND, "vcf file not found"));
+            }
+            let start_canon = std::fs::canonicalize(&start).unwrap_or_else(|_| start.clone());
+            let old_canon = std::fs::canonicalize(&old_path).unwrap_or_else(|_| old_path.clone());
+            if !old_canon.starts_with(&start_canon) {
+                return Ok(text_response(StatusCode::FORBIDDEN, "vcf outside vault"));
+            }
+            let file_name = old_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let unhidden_name = file_name.strip_prefix('.').unwrap_or(&file_name).to_string();
+            if unhidden_name.is_empty() || unhidden_name == "vcf" {
+                return Ok(text_response(StatusCode::BAD_REQUEST, "invalid hidden vcf filename"));
+            }
+            let unhidden_path = old_path.with_file_name(&unhidden_name);
+            if unhidden_path.exists() {
+                return Ok(text_response(StatusCode::CONFLICT, "unhidden vcf already exists"));
+            }
+            if let Err(e) = std::fs::rename(&old_path, &unhidden_path) {
+                return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("unhide failed: {}", e)));
+            }
+            let Some(updated) = parse_vcard(&unhidden_path) else {
+                let _ = std::fs::rename(&unhidden_path, &old_path);
+                return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, "reparse error after unhide"));
+            };
+            let mut st = state.lock().unwrap();
+            st.db.remove(&id);
+            st.db.remove(&existing.uid);
+            st.db.insert(updated.uid.clone(), updated.clone());
+            return Ok(json_response(StatusCode::OK, &updated));
+        }
+
         // GET/PUT /api/contacts/:id/log
         if rest.ends_with("/log") && rest.len() > "/log".len() {
             let id = urldecode(rest[..rest.len() - "/log".len()].trim_end_matches('/'));
-            let (root, contact_uid) = {
-                let st = state.lock().unwrap();
-                let Some(c) = st.db.get(&id) else { return Ok(not_found()); };
-                (st.start.clone(), c.uid.clone())
-            };
+            let Some((root, contact_uid)) = resolve_attachment_owner(&state, &id) else { return Ok(not_found()); };
             let dir = person_attachments_dir(&root, &contact_uid);
             let log_path = dir.join("log.md");
             let legacy_note_path = dir.join("note.md");
@@ -3117,11 +3324,7 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
         if let Some(after) = rest.strip_suffix("/attachments/open-folder").filter(|s| !s.is_empty()) {
             if method == Method::POST {
                 let id = urldecode(after.trim_end_matches('/'));
-                let (root, contact_uid) = {
-                    let st = state.lock().unwrap();
-                    let Some(c) = st.db.get(&id) else { return Ok(not_found()); };
-                    (st.start.clone(), c.uid.clone())
-                };
+                let Some((root, contact_uid)) = resolve_attachment_owner(&state, &id) else { return Ok(not_found()); };
                 let dir = person_attachments_dir(&root, &contact_uid);
                 if let Err(e) = std::fs::create_dir_all(&dir) {
                     return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("folder error: {}", e)));
@@ -3143,11 +3346,7 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
         if let Some(after) = rest.find("/attachments").map(|i| &rest[i + "/attachments".len()..]) {
             let before = &rest[..rest.find("/attachments").unwrap()];
             let id = urldecode(before.trim_end_matches('/'));
-            let (root, contact_uid) = {
-                let st = state.lock().unwrap();
-                let Some(c) = st.db.get(&id) else { return Ok(not_found()); };
-                (st.start.clone(), c.uid.clone())
-            };
+            let Some((root, contact_uid)) = resolve_attachment_owner(&state, &id) else { return Ok(not_found()); };
             if after.is_empty() || after == "/" {
                 if method == Method::GET {
                     return Ok(json_response(StatusCode::OK, &attachment_list_for(&root, &contact_uid)));

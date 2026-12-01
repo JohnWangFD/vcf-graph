@@ -13,6 +13,7 @@ export default function App () {
   const [folders, setFolders] = useState(null)
   const [filters, setFilters] = useState(EMPTY_FILTERS)
   const [search, setSearch] = useState('')
+  const [showHiddenVcfs, setShowHiddenVcfs] = useState(false)
   const [selected, setSelected] = useState(null)
   const [focus, setFocus] = useState(null)
   const [dragging, setDragging] = useState(false)
@@ -66,7 +67,7 @@ export default function App () {
       // D3: chunked loading for large datasets
       while (true) {
         if (myId !== loadIdRef.current) return
-        const chunk = await fetchContacts({ compact: true, offset, limit: chunkSize })
+        const chunk = await fetchContacts({ compact: true, offset, limit: chunkSize, includeHidden: showHiddenVcfs })
         if (myId !== loadIdRef.current) return
         if (!Array.isArray(chunk) || chunk.length === 0) break
         all = all.concat(chunk)
@@ -86,7 +87,7 @@ export default function App () {
     } finally {
       if (myId === loadIdRef.current) setLoading(false)
     }
-  }, [])
+  }, [showHiddenVcfs])
 
   useEffect(() => { load() }, [load])
 
@@ -107,13 +108,24 @@ export default function App () {
     if (!ok) setSelected(null)
   }, [graph]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const toggleCategory = id =>
-    setFilters(f => ({
-      ...f,
-      hiddenCategories: f.hiddenCategories.includes(id)
-        ? f.hiddenCategories.filter(x => x !== id)
-        : [...f.hiddenCategories, id]
-    }))
+  const toggleCategory = id => {
+    const target = graph.categoryById.get(id)
+    const targetPath = target?.fullPath || target?.fullName || target?.name || ''
+    const group = graph.categories
+      .filter(c => {
+        const p = c.fullPath || c.fullName || c.name || ''
+        return p === targetPath || (targetPath && p.startsWith(targetPath + '.'))
+      })
+      .map(c => c.id)
+    const ids = group.length ? group : [id]
+    setFilters(f => {
+      const hidden = new Set(f.hiddenCategories || [])
+      const shouldEnable = hidden.has(id)
+      if (shouldEnable) ids.forEach(x => hidden.delete(x))
+      else ids.forEach(x => hidden.add(x))
+      return { ...f, hiddenCategories: [...hidden] }
+    })
+  }
 
   const disableAllCategories = () =>
     setFilters(f => ({ ...f, hiddenCategories: graph.categories.map(c => c.id) }))
@@ -205,6 +217,13 @@ export default function App () {
     setError(null)
   }, [])
 
+  const onContactRemoved = useCallback((id) => {
+    if (!id) return
+    setContacts(prev => prev.filter(c => (c.uid || c.id) !== id))
+    setSelected(null)
+    setError(null)
+  }, [])
+
   // Adds a UID to a vCard that has none. The backend writes only the UID line,
   // so the contact's identity (and layout key) changes from filename to UUID.
   const onCreateUid = useCallback(async (contactId) => {
@@ -286,6 +305,8 @@ export default function App () {
         onRequireAllCategoriesVisibleChange={setRequireAllCategoriesVisible}
         search={search}
         onSearchChange={setSearch}
+        showHiddenVcfs={showHiddenVcfs}
+        onToggleShowHiddenVcfs={() => setShowHiddenVcfs(v => !v)}
         onRelayout={async () => { try { const pos = await recomputeLayout(); setPositions(pos) } catch(e){} ; actionsRef.current?.relayout() }}
         onFit={() => actionsRef.current?.fit()}
         onReload={() => load()}
@@ -380,9 +401,11 @@ export default function App () {
           onSavePhoto={onSavePhoto}
           onCreateUid={onCreateUid}
           onContactUpdated={onContactUpdated}
+          onContactRemoved={onContactRemoved}
           saving={saving}
           callSessionActive={callSessionActive}
           onCallSessionChange={setCallSessionActive}
+          showHiddenVcfs={showHiddenVcfs}
         />
       </main>
     </div>

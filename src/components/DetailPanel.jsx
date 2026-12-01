@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import QRCode from 'react-qr-code'
-import { fetchAttachments, fetchContact, fetchFolders, fetchLog, moveContact, openAttachmentFolder, saveLog, attachmentUrl, smartCall, endCall, sendSms } from '../lib/api.js'
+import { fetchAttachments, fetchContact, fetchFolders, fetchLog, hideContactVcf, moveContact, openAttachmentFolder, saveLog, attachmentUrl, smartCall, endCall, sendSms, pullScreenRecording, unhideContactVcf } from '../lib/api.js'
 import { appendToLog, splitTodoNote } from '../lib/todoNote.js'
 import { fileToSquareJpeg } from '../lib/image.js'
 import { contactToVcardQr } from '../lib/vcard.js'
@@ -21,6 +21,7 @@ const DEFAULT_PRIVATE_FIELDS = [
   ['X-WECHAT', 'WeChat'],
   ['X-XCOM', 'X.com'],
   ['X-WHATSAPP', 'WhatsApp'],
+  ['X-OWNED-COMPANIES', 'Owned Companies'],
 ]
 const ALL_PRIVATE_FIELDS = [...PHONETIC_PRIVATE_FIELDS, ...DEFAULT_PRIVATE_FIELDS]
 
@@ -80,7 +81,7 @@ async function copyToClipboard (text) {
   }
 }
 
-export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, onSave, onSavePhoto, onCreateUid, onContactUpdated, saving, callSessionActive, onCallSessionChange }) {
+export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, onSave, onSavePhoto, onCreateUid, onContactUpdated, onContactRemoved, saving, callSessionActive, onCallSessionChange, showHiddenVcfs }) {
   const [draft, setDraft] = useState(null)
   const [editing, setEditing] = useState(false)
   const [showPrivate, setShowPrivate] = useState(false)
@@ -96,6 +97,7 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
   const [vcfMoveOpen, setVcfMoveOpen] = useState(false)
   const [vcfMoveBusy, setVcfMoveBusy] = useState(false)
   const [vcfMoveError, setVcfMoveError] = useState('')
+  const [vcfHideBusy, setVcfHideBusy] = useState(false)
   const [vcfFolders, setVcfFolders] = useState(null)
   const [vcfMoveDir, setVcfMoveDir] = useState('')
   const [photoBusy, setPhotoBusy] = useState(false)
@@ -110,6 +112,7 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
   const [callBusy, setCallBusy] = useState('')
   const [callMsg, setCallMsg] = useState(null)
   const [endBusy, setEndBusy] = useState('')
+  const [pullBusy, setPullBusy] = useState('')
   const [activeCallKey, setActiveCallKey] = useState('')
   const [callLogNote, setCallLogNote] = useState('regular status update')
   const [smsOpen, setSmsOpen] = useState({})
@@ -145,11 +148,9 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
   useEffect(() => {
     let cancelled = false
     const personId = selected?.kind === 'person' ? selected.personId : null
-    // The graph object is rebuilt whenever contacts change (e.g. after a photo
-    // save). Only reload the draft when a *different* person is selected, so
-    // an in-progress edit is not reset.
-    const changed = lastPersonRef.current !== personId
-    lastPersonRef.current = personId
+    const catId = selected?.kind === 'category' || selected?.kind === 'subcategory' || selected?.kind === 'subsubcategory' ? selected.id : null
+    const changed = lastPersonRef.current !== (personId || catId || null)
+    lastPersonRef.current = personId || catId || null
     if (personId) {
       if (!changed) return
       const c = graph.contactById.get(personId)
@@ -163,12 +164,24 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
       setLogError('')
       setAttachments(null)
       loadAttachments(personId)
-      // fetch full contact details (D3: compact graph may not have all fields)
       fetchContact(personId).then(full => {
         if (cancelled) return
         setDraft(prev => ({ ...(prev || {}), ...full, categories: [...(full.categories || [])], private_fields: normalizePrivateFields(full.private_fields ?? prev?.private_fields) }))
         setNoteEditing(editingNow => { if (!editingNow) setNoteDraftText(String(full.note || '').replace(/\\n/g, '\n')); return editingNow })
       }).catch(() => {})
+    } else if (catId) {
+      if (!changed) return
+      const cat = graph.categoryById.get(catId)
+      setDraft(null)
+      setEditing(false)
+      setNoteEditing(false)
+      setNoteMsg(null)
+      setNoteDraftText('')
+      setLogOpen(false)
+      setLogDraft('')
+      setLogError('')
+      setAttachments(null)
+      if (cat?.categoryUuid) loadAttachments(cat.categoryUuid)
     } else {
       setDraft(null)
       setEditing(false)
@@ -322,11 +335,46 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
     }
   }
 
+  const handleToggleHideVcf = async () => {
+    const id = draft?.uid || draft?.id
+    if (!id || vcfHideBusy) return
+    const isHidden = !!draft?.hidden
+    if (!isHidden) {
+      if (!window.confirm('Hide this VCF? It will be renamed to a hidden file.')) return
+    }
+    setVcfHideBusy(true)
+    setVcfMoveError('')
+    try {
+      if (isHidden) {
+        const updated = await unhideContactVcf(id)
+        setDraft(prev => ({ ...(prev || {}), ...updated, categories: [...(updated.categories || [])], private_fields: normalizePrivateFields(updated.private_fields ?? prev?.private_fields), file_path: updated.file_path || prev?.file_path || '' }))
+        onContactUpdated?.(updated, id)
+      } else {
+        const updated = await hideContactVcf(id)
+        if (showHiddenVcfs) {
+          setDraft(prev => ({ ...(prev || {}), ...updated, categories: [...(updated.categories || [])], private_fields: normalizePrivateFields(updated.private_fields ?? prev?.private_fields), file_path: updated.file_path || prev?.file_path || '' }))
+          onContactUpdated?.(updated, id)
+        } else {
+          onContactRemoved?.(updated?.uid || id)
+        }
+      }
+    } catch (e) {
+      setVcfMoveError(e.message || (isHidden ? 'Unhide failed' : 'Hide failed'))
+    } finally {
+      setVcfHideBusy(false)
+    }
+  }
+
+  const selectedCategory = selected?.kind === 'category' || selected?.kind === 'subcategory' || selected?.kind === 'subsubcategory'
+    ? graph.categoryById.get(selected.id)
+    : null
+  const attachmentOwnerId = draft?.uid || selectedCategory?.categoryUuid || null
+
   const openLog = async () => {
-    if (!draft?.uid) return
+    if (!attachmentOwnerId) return
     setLogError('')
     try {
-      const n = await fetchLog(draft.uid)
+      const n = await fetchLog(attachmentOwnerId)
       setLogDraft(n.content || '')
       setLogOpen(true)
     } catch (e) {
@@ -335,13 +383,13 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
   }
 
   const saveLogHandler = async () => {
-    if (!draft?.uid) return
+    if (!attachmentOwnerId) return
     setLogSaving(true)
     setLogError('')
     try {
-      await saveLog(draft.uid, logDraft)
+      await saveLog(attachmentOwnerId, logDraft)
       setLogOpen(false)
-      await loadAttachments(draft.uid)
+      await loadAttachments(attachmentOwnerId)
     } catch (e) {
       setLogError(e.message || 'Failed to save log')
     } finally {
@@ -400,11 +448,11 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
   }
 
   const openFolderHandler = async () => {
-    if (!draft?.uid) return
+    if (!attachmentOwnerId) return
     setAttError('')
     try {
-      await openAttachmentFolder(draft.uid)
-      await loadAttachments(draft.uid)
+      await openAttachmentFolder(attachmentOwnerId)
+      await loadAttachments(attachmentOwnerId)
     } catch (e) {
       setAttError(e.message || 'Failed to open folder')
     }
@@ -473,6 +521,26 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
       setEndBusy('')
       setActiveCallKey('')
       onCallSessionChange?.(false)
+    }
+  }
+
+  const handlePullScreenRecording = async (key) => {
+    const contactId = draft?.uid || draft?.id
+    if (!contactId || pullBusy) return
+    setPullBusy(key)
+    setCallMsg(null)
+    try {
+      const res = await pullScreenRecording(contactId)
+      if (res?.ok) {
+        setCallMsg({ key, ok: true, text: `Pulled ${res.name || 'recording'}` })
+        if (draft?.uid) await loadAttachments(draft.uid)
+      } else {
+        setCallMsg({ key, ok: false, text: res?.error || 'Pull failed' })
+      }
+    } catch (e) {
+      setCallMsg({ key, ok: false, text: e.message || 'Pull failed' })
+    } finally {
+      setPullBusy('')
     }
   }
 
@@ -551,12 +619,84 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
     return () => window.removeEventListener('paste', onPaste)
   }, [editing, draft?.uid, onSavePhoto])
 
+  const attachmentOwnerLabel = selectedCategory
+    ? (selectedCategory.fullPath || selectedCategory.fullName || selectedCategory.name || selectedCategory.categoryUuid)
+    : ([draft?.first_name, draft?.last_name].filter(Boolean).join(' ') || draft?.name || draft?.uid || '')
+  const attachmentsBlock = (
+    <div className="kv attachments">
+      <h4>Attachments</h4>
+      {!attachmentOwnerId ? (
+        <div className="hint">Create a UID to enable attachments.</div>
+      ) : (
+        <>
+          <div className="btn-row" style={{ marginBottom: 8 }}>
+            <button className="btn sm" onClick={openLog}>Edit log</button>
+            <button className="btn sm" onClick={openFolderHandler}>Open folder</button>
+            <button className="btn sm" onClick={() => loadAttachments(attachmentOwnerId)} disabled={attLoading}>{attLoading ? '…' : 'Refresh'}</button>
+          </div>
+          {attachments?.log?.exists && (
+            <div className="note-preview" title="log.md preview">{attachments.log.preview || '(empty log)'}</div>
+          )}
+          {attError && <div className="photo-error">{attError}</div>}
+          {!logOpen && logError && <div className="photo-error">{logError}</div>}
+          {logOpen && (
+            <div className="log-modal-overlay" onClick={() => { if (!logSaving) { setLogOpen(false); setLogError('') } }}>
+              <div className="log-modal" onClick={e => e.stopPropagation()}>
+                <div className="log-modal-header">
+                  <div>
+                    <h4 style={{ margin: 0 }}>Edit log.md</h4>
+                    <div className="hint" style={{ marginTop: 4 }}>{attachmentOwnerLabel}</div>
+                  </div>
+                  <button className="btn sm" onClick={() => { if (!logSaving) { setLogOpen(false); setLogError('') } }}>Close</button>
+                </div>
+                <div className="log-modal-body">
+                  <textarea
+                    className="edit-input log-modal-textarea"
+                    value={logDraft}
+                    onChange={e => setLogDraft(e.target.value)}
+                    placeholder="Write markdown log…"
+                    spellCheck={false}
+                  />
+                </div>
+                {logError && <div className="photo-error" style={{ margin: '0 16px 12px' }}>{logError}</div>}
+                <div className="log-modal-actions">
+                  <button className="btn sm primary" onClick={saveLogHandler} disabled={logSaving}>{logSaving ? 'Saving…' : 'Save log'}</button>
+                  <button className="btn sm" onClick={() => { if (!logSaving) { setLogOpen(false); setLogError('') } }} disabled={logSaving}>Cancel</button>
+                </div>
+              </div>
+            </div>
+          )}
+          {attachments?.files?.length > 0 ? (
+            <div className="att-list">
+              {attachments.files.map(f => (
+                <a
+                  key={f.name}
+                  className="att-file"
+                  href={attachmentUrl(attachmentOwnerId, f.name)}
+                  target="_blank"
+                  rel="noreferrer"
+                  title={f.name}
+                >
+                  <span className="att-name">{f.name}</span>
+                  <span className="att-meta">{Math.ceil((f.size || 0) / 1024)} KB</span>
+                </a>
+              ))}
+            </div>
+          ) : (
+            !attLoading && <div className="hint">No attachment files. Use Open folder, drop files in, then Refresh.</div>
+          )}
+        </>
+      )}
+    </div>
+  )
+
   if (!selected) return null
 
   if (selected.kind === 'category' || selected.kind === 'subcategory' || selected.kind === 'subsubcategory') {
-    const cat = graph.categoryById.get(selected.id)
+    const cat = selectedCategory
     if (!cat) return null
     const kindLabel = selected.kind === 'subcategory' ? 'subcategory' : selected.kind === 'subsubcategory' ? 'subsubcategory' : 'category'
+    const catPath = cat.fullPath || cat.fullName || cat.name
     return (
       <aside className="detail">
         <header>
@@ -566,10 +706,11 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
         <div className="person-head">
           <div className="avatar letter" style={{ width: 48, height: 48, fontSize: 18, background: cat.color, color: '#0b1d17' }}>#</div>
           <div>
-            <h3>{cat.name}</h3>
+            <h3>{catPath}</h3>
             <div className="sub">{cat.members.length} contact{cat.members.length === 1 ? '' : 's'}</div>
           </div>
         </div>
+        {attachmentsBlock}
         <div className="kv">
           <h4>Contacts</h4>
           {cat.members.map(m => (
@@ -617,78 +758,10 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
     }
   }
 
-  const attachmentsBlock = (
-          <div className="kv attachments">
-      <h4>Attachments</h4>
-      {!(draft.has_uid && draft.uid) ? (
-        <div className="hint">Create a UID to enable attachments.</div>
-      ) : (
-        <>
-          <div className="btn-row" style={{ marginBottom: 8 }}>
-            <button className="btn sm" onClick={openLog}>Edit log</button>
-            <button className="btn sm" onClick={openFolderHandler}>Open folder</button>
-            <button className="btn sm" onClick={() => loadAttachments(draft.uid)} disabled={attLoading}>{attLoading ? '…' : 'Refresh'}</button>
-          </div>
-          {attachments?.log?.exists && (
-            <div className="note-preview" title="log.md preview">{attachments.log.preview || '(empty log)'}</div>
-          )}
-          {attError && <div className="photo-error">{attError}</div>}
-          {!logOpen && logError && <div className="photo-error">{logError}</div>}
-          {logOpen && (
-            <div className="log-modal-overlay" onClick={() => { if (!logSaving) { setLogOpen(false); setLogError('') } }}>
-              <div className="log-modal" onClick={e => e.stopPropagation()}>
-                <div className="log-modal-header">
-                  <div>
-                    <h4 style={{ margin: 0 }}>Edit log.md</h4>
-                    <div className="hint" style={{ marginTop: 4 }}>{[draft.first_name, draft.last_name].filter(Boolean).join(' ') || draft.name || draft.uid}</div>
-                  </div>
-                  <button className="btn sm" onClick={() => { if (!logSaving) { setLogOpen(false); setLogError('') } }}>Close</button>
-                </div>
-                <div className="log-modal-body">
-                  <textarea
-                    className="edit-input log-modal-textarea"
-                    value={logDraft}
-                    onChange={e => setLogDraft(e.target.value)}
-                    placeholder="Write markdown log…"
-                    spellCheck={false}
-                  />
-                </div>
-                {logError && <div className="photo-error" style={{ margin: '0 16px 12px' }}>{logError}</div>}
-                <div className="log-modal-actions">
-                  <button className="btn sm primary" onClick={saveLogHandler} disabled={logSaving}>{logSaving ? 'Saving…' : 'Save log'}</button>
-                  <button className="btn sm" onClick={() => { if (!logSaving) { setLogOpen(false); setLogError('') } }} disabled={logSaving}>Cancel</button>
-                </div>
-              </div>
-            </div>
-          )}
-          {attachments?.files?.length > 0 ? (
-            <div className="att-list">
-              {attachments.files.map(f => (
-                <a
-                  key={f.name}
-                  className="att-file"
-                  href={attachmentUrl(draft.uid, f.name)}
-                  target="_blank"
-                  rel="noreferrer"
-                  title={f.name}
-                >
-                  <span className="att-name">{f.name}</span>
-                  <span className="att-meta">{Math.ceil((f.size || 0) / 1024)} KB</span>
-                </a>
-              ))}
-            </div>
-          ) : (
-            !attLoading && <div className="hint">No attachment files. Use Open folder, drop files in, then Refresh.</div>
-          )}
-        </>
-      )}
-    </div>
-  )
-
   return (
     <aside className="detail">
       <header>
-        <span className="kind">person</span>
+        <span className="kind">person{draft.hidden ? ' · hidden' : ''}</span>
         <button className="close" onClick={onClose} title="Close">✕</button>
       </header>
 
@@ -793,6 +866,11 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
         )}
         {editing && (
           <>
+            {draft.file_path && (
+              <button className="btn sm danger" onClick={handleToggleHideVcf} disabled={vcfHideBusy || saving} title={draft.hidden ? 'Unhide VCF and return it to graph' : 'Rename VCF to hidden file'}>
+                {vcfHideBusy ? (draft.hidden ? 'Unhiding…' : 'Hiding…') : (draft.hidden ? 'Unhide VCF' : 'Hide VCF')}
+              </button>
+            )}
             <button className="btn sm primary" onClick={handleSave} disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
             <button className="btn sm" onClick={() => {
               const c = graph.contactById.get(selected.personId)
@@ -930,9 +1008,26 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
           <label>Role</label>
           <input className="edit-input" value={draft.role || ''} onChange={e => update('role', e.target.value)} />
 
+          <label>Owned Companies</label>
+          <input
+            className="edit-input"
+            placeholder="Acme Inc; Beta LLC"
+            value={normalizePrivateFields(draft.private_fields).find(f => f.key === 'X-OWNED-COMPANIES')?.value || ''}
+            onChange={e => {
+              const value = e.target.value
+              setDraft(d => {
+                const list = normalizePrivateFields(d.private_fields)
+                const idx = list.findIndex(x => x.key === 'X-OWNED-COMPANIES')
+                if (idx >= 0) list[idx] = { ...list[idx], value }
+                else list.push({ key: 'X-OWNED-COMPANIES', value })
+                return { ...d, private_fields: list }
+              })
+            }}
+          />
+
           <label>Private fields</label>
           {normalizePrivateFields(draft.private_fields)
-            .filter(f => !PHONETIC_PRIVATE_FIELDS.some(([k]) => k === f.key))
+            .filter(f => !PHONETIC_PRIVATE_FIELDS.some(([k]) => k === f.key) && f.key !== 'X-OWNED-COMPANIES')
             .map(f => (
             <div key={f.key} style={{ marginBottom: 8 }}>
               <label style={{ fontSize: 11, opacity: 0.8 }}>{privateFieldLabel(f.key)}</label>
@@ -1003,6 +1098,14 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
                           <button
                             type="button"
                             className="btn sm call-btn"
+                            onClick={() => handlePullScreenRecording(k)}
+                            disabled={pullBusy === k || !(draft?.uid)}
+                            title="Pull latest screen recording from Android"
+                            aria-label="Pull latest screen recording"
+                          >{pullBusy === k ? '…' : '📥'}</button>
+                          <button
+                            type="button"
+                            className="btn sm call-btn"
                             onClick={() => setSmsOpen(o => ({ ...o, [k]: !o[k] }))}
                             title={`Send SMS to ${p.value}`}
                             aria-label={`Send SMS to ${p.value}`}
@@ -1059,7 +1162,13 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
             </div>
           )}
           {(() => {
-            const vals = (draft.private_fields || []).filter(f => String(f.value || '').trim())
+            const owned = (draft.private_fields || []).find(f => String(f.key || '').toUpperCase() === 'X-OWNED-COMPANIES')
+            const val = String(owned?.value || '').trim()
+            if (!val) return null
+            return <div className="kv"><div className="line"><span className="tagtype">Owned Companies</span><span>{val}</span></div></div>
+          })()}
+          {(() => {
+            const vals = (draft.private_fields || []).filter(f => String(f.value || '').trim() && String(f.key || '').toUpperCase() !== 'X-OWNED-COMPANIES')
             if (!vals.length) return null
             return (
               <div className="kv">

@@ -7,6 +7,7 @@ export default function Sidebar ({
   stats, categories, filters,
   onToggleCategory, onDisableAllCategories, onEnableAllCategories, onCollapseChange, onRequireAllCategoriesVisibleChange,
   search, onSearchChange,
+  showHiddenVcfs, onToggleShowHiddenVcfs,
   onRelayout, onFit, onReload, onCreateContact, folders, onSelectFolder, hasData, error, loading,
   contacts, onSelectPerson
 }) {
@@ -16,7 +17,7 @@ export default function Sidebar ({
   const [newFirstName, setNewFirstName] = useState('')
   const [newCats, setNewCats] = useState([])
   const [creating, setCreating] = useState(false)
-  const [folderFilter, setFolderFilter] = useState('')
+
   const upcoming = useMemo(() => upcomingEvents(contacts || []), [contacts])
   const upcomingTodos = useMemo(() => extractUpcomingTodos(contacts || []), [contacts])
   const searchResults = useMemo(() => {
@@ -96,14 +97,6 @@ export default function Sidebar ({
             <button className="btn sm primary" onClick={() => setNewOpen(v => !v)} disabled={creating}>+ New</button>
           </div>
         </div>
-        {folders?.entries.length > 20 && (
-          <input
-            className="folder-filter"
-            placeholder="Filter folders…"
-            value={folderFilter}
-            onChange={e => setFolderFilter(e.target.value)}
-          />
-        )}
         <select
           className="folder-select"
           value={folders?.root || ''}
@@ -115,7 +108,6 @@ export default function Sidebar ({
             const attRoot = folders.start ? `${folders.start.replace(/\/+$/, '')}/attachments` : ''
             return folders.entries
               .filter(e => !attRoot || (e.path !== attRoot && !e.path.startsWith(attRoot + '/')))
-              .filter(e => e.kind === 'root' || e.path.toLowerCase().includes(folderFilter.toLowerCase()))
               .map(e => (
               <option key={e.path} value={e.path}>
                 {e.kind === 'root' ? e.path
@@ -165,12 +157,22 @@ export default function Sidebar ({
       <section>
         <h2>Search</h2>
         <div className="search-wrap">
-          <input
-            className="search"
-            placeholder="Find a person, nickname, email, title or category…"
-            value={search}
-            onChange={e => onSearchChange(e.target.value)}
-          />
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+            <input
+              className="search"
+              style={{ flex: 1 }}
+              placeholder="Find a person, nickname, email, title or category…"
+              value={search}
+              onChange={e => onSearchChange(e.target.value)}
+            />
+            <button
+              type="button"
+              className={'btn sm' + (showHiddenVcfs ? ' primary' : '')}
+              onClick={onToggleShowHiddenVcfs}
+              title={showHiddenVcfs ? 'Showing hidden VCFs (click to hide)' : 'Show hidden VCFs'}
+              aria-label={showHiddenVcfs ? 'Hide hidden VCFs' : 'Show hidden VCFs'}
+            >{showHiddenVcfs ? '👁' : '◌'}</button>
+          </div>
           {search.trim() && (
             <div className="search-results">
               {searchResults.length === 0 ? (
@@ -186,7 +188,7 @@ export default function Sidebar ({
                     onClick={() => onSelectPerson?.(id)}
                     title={c.name}
                   >
-                    <span className="search-result-name">{c.name || 'Unnamed'}</span>
+                    <span className="search-result-name">{c.name || 'Unnamed'}{c.hidden ? ' (hidden)' : ''}</span>
                     {sub && <span className="search-result-sub">{sub}</span>}
                   </button>
                 )
@@ -263,14 +265,15 @@ export default function Sidebar ({
           </div>
         </div>
         <div className="chip-row">
-          {categories.map(c => (
+          {[...categories].sort((a, b) => (a.fullPath || a.fullName || a.name || '').localeCompare(b.fullPath || b.fullName || b.name || '', undefined, { sensitivity: 'base' })).map(c => (
             <button
               key={c.id}
               className={'chip' + (filters.hiddenCategories.includes(c.id) ? ' off' : '')}
               onClick={() => onToggleCategory(c.id)}
+              title={c.fullName || c.name}
             >
               <span className="dot" style={{ background: c.color }} />
-              {c.name}
+              {c.fullName || c.name}
               <span className="count">{c.members.length}</span>
             </button>
           ))}
