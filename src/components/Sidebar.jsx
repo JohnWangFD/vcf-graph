@@ -92,7 +92,7 @@ export default function Sidebar ({
           <circle cx="43" cy="45" r="6" fill="currentColor" />
         </svg>
         <div>
-          <h1>KinGraph</h1>
+          <h1>VcfGraph</h1>
           <p>people and their circles</p>
         </div>
       </div>
@@ -249,6 +249,14 @@ export default function Sidebar ({
         <label className="check">
           <input
             type="checkbox"
+            checked={!!filters.onlyOwnedCompanies}
+            onChange={e => onOnlyOwnedCompaniesChange(e.target.checked)}
+          />
+          Only contacts with owned companies
+        </label>
+        <label className="check">
+          <input
+            type="checkbox"
             checked={filters.collapseCategories}
             onChange={e => onCollapseChange(e.target.checked)}
           />
@@ -261,14 +269,6 @@ export default function Sidebar ({
             onChange={e => onRequireAllCategoriesVisibleChange(e.target.checked)}
           />
           Show person when all categories show
-        </label>
-        <label className="check">
-          <input
-            type="checkbox"
-            checked={!!filters.onlyOwnedCompanies}
-            onChange={e => onOnlyOwnedCompaniesChange(e.target.checked)}
-          />
-          Only contacts with owned companies
         </label>
       </section>
 

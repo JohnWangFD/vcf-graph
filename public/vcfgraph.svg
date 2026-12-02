@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="KinGraph">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="VcfGraph">
   <rect width="64" height="64" rx="14" fill="#0f1720"/>
   <path d="M21 45 L32 18 L43 45" fill="none" stroke="#4da3ff" stroke-width="5"
         stroke-linecap="round" stroke-linejoin="round"/>

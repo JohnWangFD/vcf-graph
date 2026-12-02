@@ -658,12 +658,39 @@ export default function GraphView({
 
     // initial camera fit
     resize()
-    let minX=Infinity,maxX=-Infinity,minY=Infinity,maxY=-Infinity
-    for (const [,n] of g.nodes){ minX=Math.min(minX,n.x); maxX=Math.max(maxX,n.x); minY=Math.min(minY,n.y); maxY=Math.max(maxY,n.y) }
-    if (isFinite(minX)) { cam.x=(minX+maxX)/2; cam.y=(minY+maxY)/2; const w=canvas.width||800,h=canvas.height||600; cam.ratio=Math.max((maxX-minX)/(w*0.8),(maxY-minY)/(h*0.8),0.1) }
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity
+    let anyVisible = false
+    for (const [id, n] of g.nodes) {
+      if (!nodeVisible(id, n)) continue
+      anyVisible = true
+      minX = Math.min(minX, n.x); maxX = Math.max(maxX, n.x); minY = Math.min(minY, n.y); maxY = Math.max(maxY, n.y)
+    }
+    if (!anyVisible) {
+      for (const [, n] of g.nodes) { minX = Math.min(minX, n.x); maxX = Math.max(maxX, n.x); minY = Math.min(minY, n.y); maxY = Math.max(maxY, n.y) }
+    }
+    if (isFinite(minX)) { cam.x = (minX + maxX) / 2; cam.y = (minY + maxY) / 2; const w = canvas.width || 800, h = canvas.height || 600; cam.ratio = Math.max((maxX - minX) / (w * 0.8), (maxY - minY) / (h * 0.8), 0.1) }
 
     if (actionsRef) actionsRef.current = {
-      fit: () => { let a=Infinity,b=-Infinity,c=Infinity,d=-Infinity; for(const [,n] of g.nodes){a=Math.min(a,n.x);b=Math.max(b,n.x);c=Math.min(c,n.y);d=Math.max(d,n.y)} if(isFinite(a)){cam.x=(a+b)/2;cam.y=(c+d)/2;const w=canvas.width||800,h=canvas.height||600;cam.ratio=Math.max((b-a)/(w*0.8),(d-c)/(h*0.8),0.1); schedule()} },
+      fit: () => {
+        let a = Infinity, b = -Infinity, c = Infinity, d = -Infinity
+        let any = false
+        for (const [id, n] of g.nodes) {
+          if (!nodeVisible(id, n)) continue
+          any = true
+          a = Math.min(a, n.x); b = Math.max(b, n.x); c = Math.min(c, n.y); d = Math.max(d, n.y)
+        }
+        if (!any) {
+          for (const [, n] of g.nodes) {
+            a = Math.min(a, n.x); b = Math.max(b, n.x); c = Math.min(c, n.y); d = Math.max(d, n.y)
+          }
+        }
+        if (isFinite(a)) {
+          cam.x = (a + b) / 2; cam.y = (c + d) / 2
+          const w = canvas.width || 800, h = canvas.height || 600
+          cam.ratio = Math.max((b - a) / (w * 0.8), (d - c) / (h * 0.8), 0.1)
+          schedule()
+        }
+      },
       relayout: () => schedule()
     }
 

@@ -1,5 +1,5 @@
 {
-  "name": "kingraph",
+  "name": "vcfgraph",
   "private": true,
   "version": "0.1.0",
   "type": "module",
@@ -15,6 +15,7 @@
     "graphology": "^0.26.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
+    "react-qr-code": "^2.2.0",
     "regraph": "^0.0.1",
     "sigma": "^4.0.6"
   },

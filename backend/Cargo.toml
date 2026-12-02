@@ -1,5 +1,5 @@
 [package]
-name = "kingraph-backend"
+name = "vcfgraph"
 version = "0.1.0"
 edition = "2021"
 
@@ -14,3 +14,4 @@ mime = "0.3"
 once_cell = "1"
 rayon = "1.12.0"
 notify = "9.0.0"
+rust-embed = "8"

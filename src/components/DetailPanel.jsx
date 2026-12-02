@@ -871,7 +871,6 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
                 {vcfHideBusy ? (draft.hidden ? 'Unhiding…' : 'Hiding…') : (draft.hidden ? 'Unhide VCF' : 'Hide VCF')}
               </button>
             )}
-            <button className="btn sm primary" onClick={handleSave} disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
             <button className="btn sm" onClick={() => {
               const c = graph.contactById.get(selected.personId)
               setDraft(prev => {
@@ -882,6 +881,7 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
               setEditing(false)
               if (selected?.personId) fetchContact(selected.personId).then(full => setDraft(prev => prev ? ({ ...prev, ...full, categories: [...(full.categories || [])], private_fields: normalizePrivateFields(full.private_fields ?? prev.private_fields), file_path: full.file_path || prev.file_path || '' }) : prev)).catch(() => {})
             }}>Cancel</button>
+            <button className="btn sm primary" onClick={handleSave} disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
           </>
         )}
         {!editing && (

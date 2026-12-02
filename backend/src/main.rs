@@ -4,6 +4,7 @@ mod community;
 
 use hyper::service::{make_service_fn, service_fn};
 use hyper::{Body, Method, Request, Response, Server, StatusCode};
+use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -11,6 +12,10 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use walkdir::WalkDir;
+
+#[derive(RustEmbed)]
+#[folder = "../dist"]
+struct DistAssets;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Phone { pub r#type: String, pub value: String }
@@ -614,7 +619,14 @@ fn expand_tilde(input: &str, home: &Path) -> PathBuf {
     PathBuf::from(input)
 }
 
-fn config_file() -> Option<PathBuf> {
+fn config_file_new() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("vcfgraph").join("config.json"))
+}
+
+fn config_file_old() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
@@ -622,13 +634,29 @@ fn config_file() -> Option<PathBuf> {
 }
 
 fn load_saved_root() -> Option<PathBuf> {
-    let raw = std::fs::read_to_string(config_file()?).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    v.get("root")?.as_str().map(PathBuf::from)
+    if let Some(path) = config_file_new() {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(r) = v.get("root").and_then(|x| x.as_str()) {
+                    return Some(PathBuf::from(r));
+                }
+            }
+        }
+    }
+    if let Some(path) = config_file_old() {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(r) = v.get("root").and_then(|x| x.as_str()) {
+                    return Some(PathBuf::from(r));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn save_saved_root(root: &Path) -> std::io::Result<()> {
-    let Some(path) = config_file() else { return Ok(()) };
+    let Some(path) = config_file_new() else { return Ok(()) };
     if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
     let body = serde_json::json!({ "root": root.to_string_lossy() }).to_string();
     let tmp = path.with_extension("json.tmp");
@@ -667,15 +695,17 @@ struct CliArgs {
     dist: Option<String>,
     open: bool,
     port: Option<u16>,
+    browser_args: Option<String>,
 }
 
 fn usage() -> String {
-    "usage: kingraph-backend [--dir PATH] [--dist DIR] [--open] [--port PORT] [PATH]\n\n\
+    "usage: vcfgraph [--dir PATH] [--dist DIR] [--open] [--port PORT] [--browser-args ARGS] [PATH]\n\n\
      Scans PATH recursively for .vcf cards. Without an argument it uses\n\
-     $KINGRAPH_DIR, then the last used folder, then ~/Contacts.\n\
-     --dist DIR   Serve frontend static files from DIR.\n\
-     --open       Open the UI in an independent app window (falls back to default browser).\n\
-     --port PORT  Listen port (default: 8090, 0 = auto).\n"
+     $VCFGRAPH_DIR (or $KINGRAPH_DIR), then the last used folder, then ~/Contacts.\n\
+     --dist DIR          Serve frontend static files from DIR ($VCFGRAPH_DIST or $KINGRAPH_DIST).\n\
+     --open              Open the UI in an independent app window (falls back to default browser).\n\
+     --port PORT         Listen port (default: 8090, 0 = auto).\n\
+     --browser-args ARGS Extra args passed to Chromium/Chrome when --open is used.\n"
         .to_string()
 }
 
@@ -712,6 +742,13 @@ fn parse_cli_args() -> Result<CliArgs, String> {
             continue;
         } else if let Some(v) = a.strip_prefix("--port=") {
             out.port = Some(v.parse::<u16>().map_err(|_| format!("invalid port: {}\n\n{}", v, usage()))?);
+        } else if a == "--browser-args" {
+            let Some(v) = args.get(i + 1) else { return Err(format!("--browser-args needs a value\n\n{}", usage())); };
+            out.browser_args = Some(v.clone());
+            i += 2;
+            continue;
+        } else if let Some(v) = a.strip_prefix("--browser-args=") {
+            out.browser_args = Some(v.to_string());
         } else if a.starts_with('-') {
             return Err(format!("unknown option: {}\n\n{}", a, usage()));
         } else if out.dir.is_none() {
@@ -972,7 +1009,15 @@ fn compute_file_hash(root: &Path) -> String {
     format!("{:x}", hasher.finish())
 }
 
-fn cache_dir() -> PathBuf {
+fn cache_dir_new() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("vcfgraph")
+}
+
+fn cache_dir_old() -> PathBuf {
     std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
@@ -989,7 +1034,11 @@ fn root_hash(root: &Path) -> String {
 }
 
 fn positions_cache_path(root: &Path) -> PathBuf {
-    cache_dir().join(format!("positions-{}.json", root_hash(root)))
+    cache_dir_new().join(format!("positions-{}.json", root_hash(root)))
+}
+
+fn positions_cache_path_old(root: &Path) -> PathBuf {
+    cache_dir_old().join(format!("positions-{}.json", root_hash(root)))
 }
 
 fn load_positions_cache(path: &Path, hash: &str) -> Option<HashMap<String, Position>> {
@@ -2101,14 +2150,10 @@ fn folder_listing(start: &Path, root: &Path) -> serde_json::Value {
 }
 
 fn resolve_dist_dir(cli: &CliArgs) -> Option<PathBuf> {
-    let raw = cli.dist.clone().or_else(|| std::env::var("KINGRAPH_DIST").ok());
-    let p = if let Some(r) = raw {
-        PathBuf::from(r)
-    } else {
-        std::env::current_exe().ok()
-            .and_then(|exe| exe.parent().map(|p| p.join("dist")))
-            .filter(|p| p.is_dir())?
-    };
+    let raw = cli.dist.clone()
+        .or_else(|| std::env::var("VCFGRAPH_DIST").ok())
+        .or_else(|| std::env::var("KINGRAPH_DIST").ok())?;
+    let p = PathBuf::from(raw);
     let p = if p.is_absolute() { p } else { std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(p) };
     std::fs::canonicalize(&p).ok().filter(|p| p.is_dir())
 }
@@ -2120,7 +2165,12 @@ async fn main() {
         Ok(v) => v,
         Err(msg) => { eprintln!("{}", msg); std::process::exit(2); }
     };
-    let start = match choose_start_root(cli.dir.clone(), std::env::var("KINGRAPH_DIR").ok(), load_saved_root(), &home) {
+    let start = match choose_start_root(
+        cli.dir.clone(),
+        std::env::var("VCFGRAPH_DIR").ok().or_else(|| std::env::var("KINGRAPH_DIR").ok()),
+        load_saved_root(),
+        &home,
+    ) {
         Ok(p) => p,
         Err(msg) => { eprintln!("{}", msg); std::process::exit(2); }
     };
@@ -2164,13 +2214,17 @@ async fn main() {
             "google-chrome",
             "/snap/bin/chromium",
         ];
+        let extra_args: Vec<String> = if let Some(args) = &cli.browser_args {
+            args.split_whitespace().map(|s| s.to_string()).collect()
+        } else {
+            vec!["--ignore-gpu-blocklist".to_string()]
+        };
         let mut opened = false;
         for b in browsers {
-            if std::process::Command::new(b)
-                .arg(format!("--app={}", url))
-                .spawn()
-                .is_ok()
-            {
+            let mut cmd = std::process::Command::new(b);
+            cmd.arg(format!("--app={}", url));
+            for a in &extra_args { cmd.arg(a); }
+            if cmd.spawn().is_ok() {
                 opened = true;
                 break;
             }
@@ -2841,9 +2895,13 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
         let recompute = query.as_deref().unwrap_or("").contains("recompute=1");
         let root = state.lock().unwrap().root.clone();
         let cache = positions_cache_path(&root);
+        let cache_old = positions_cache_path_old(&root);
         let hash = compute_file_hash(&root);
         let positions = if !recompute {
             if let Some(cached) = load_positions_cache(&cache, &hash) {
+                cached
+            } else if let Some(cached) = load_positions_cache(&cache_old, &hash) {
+                save_positions_cache(&cache, &root, &hash, &cached);
                 cached
             } else {
                 let st = state.lock().unwrap();
@@ -3512,13 +3570,28 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
         return Ok(json_response(StatusCode::OK, &updated));
     }
 
-    // Static frontend (bundled dist)
+    // Static frontend
     if method == Method::GET || method == Method::HEAD {
         if !path.starts_with("/api/") {
             let dist_dir = state.lock().unwrap().dist_dir.clone();
             if let Some(dist) = dist_dir {
                 if let Some(resp) = serve_dist_file(&dist, &path, method == Method::HEAD) {
                     return Ok(resp);
+                }
+            } else {
+                if let Some(resp) = serve_embedded_file(&path, method == Method::HEAD) {
+                    return Ok(resp);
+                }
+                // fallback to exe.parent()/dist
+                if let Ok(exe) = std::env::current_exe() {
+                    if let Some(parent) = exe.parent() {
+                        let p = parent.join("dist");
+                        if p.is_dir() {
+                            if let Some(resp) = serve_dist_file(&p, &path, method == Method::HEAD) {
+                                return Ok(resp);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3545,6 +3618,37 @@ fn static_content_type(path: &Path) -> &'static str {
         "txt" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
+}
+
+fn serve_embedded_file(req_path: &str, head: bool) -> Option<Response<Body>> {
+    let decoded = urldecode(req_path);
+    let clean = decoded.trim_start_matches('/');
+    let rel = if clean.is_empty() { "index.html" } else { clean };
+    if rel.contains("..") || rel.contains('\\') || rel.contains('\0') {
+        return Some(text_response(StatusCode::BAD_REQUEST, "bad path"));
+    }
+    let (name, asset) = if let Some(a) = DistAssets::get(rel) {
+        (rel.to_string(), a)
+    } else {
+        let looks_like_asset = rel.contains('.');
+        if looks_like_asset {
+            return Some(text_response(StatusCode::NOT_FOUND, "not found"));
+        }
+        ("index.html".to_string(), DistAssets::get("index.html")?)
+    };
+    let ct = static_content_type(Path::new(&name));
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", ct)
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Access-Control-Allow-Origin", "*");
+    if ct.starts_with("text/html") {
+        builder = builder.header("Cache-Control", "no-cache");
+    } else {
+        builder = builder.header("Cache-Control", "public, max-age=3600");
+    }
+    let body = if head { Body::empty() } else { Body::from(asset.data.into_owned()) };
+    Some(builder.body(body).unwrap())
 }
 
 fn serve_dist_file(dist: &Path, req_path: &str, head: bool) -> Option<Response<Body>> {
@@ -4204,6 +4308,5 @@ mod call_recording_tests {
         let pick = select_mic_source("alsa_input.pci.analog-stereo", &sources);
         assert_eq!(pick.as_deref(), Some("alsa_input.pci.analog-stereo"));
     }
-
 
 }

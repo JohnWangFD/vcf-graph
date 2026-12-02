@@ -2,5 +2,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    kingraph_lib::run()
+    vcfgraph_lib::run()
 }

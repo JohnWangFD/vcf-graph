@@ -1,20 +1,22 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "KinGraph",
+  "productName": "VcfGraph",
   "version": "0.1.0",
-  "identifier": "com.kingraph.app",
+  "identifier": "com.vcfgraph.app",
   "build": {
-    "beforeDevCommand": "npm run dev",
-    "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeDevCommand": "sh -c 'cd .. && npm run build && cargo build --manifest-path backend/Cargo.toml && exec ./backend/target/debug/vcfgraph --dist ./dist --port 8090'",
+    "devUrl": "http://127.0.0.1:8090",
+    "beforeBuildCommand": "sh -c 'cd .. && npm run build && cargo build --release --manifest-path backend/Cargo.toml'",
     "frontendDist": "../dist"
   },
   "app": {
     "windows": [
       {
-        "title": "KinGraph",
-        "width": 800,
-        "height": 600
+        "label": "main",
+        "title": "VcfGraph",
+        "width": 1400,
+        "height": 900,
+        "visible": false
       }
     ],
     "security": {
@@ -23,13 +25,17 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["deb", "appimage"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "resources": {
+      "../backend/target/release/vcfgraph": "bin/vcfgraph",
+      "../dist": "dist"
+    }
   }
 }
