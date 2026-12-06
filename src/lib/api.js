@@ -1,8 +1,9 @@
 const BASE = ''
 
-export async function fetchContacts({ compact = false, offset = 0, limit } = {}) {
+export async function fetchContacts({ compact = false, offset = 0, limit, includeHidden = false } = {}) {
   const params = new URLSearchParams()
   if (compact) params.set('compact', '1')
+  if (includeHidden) params.set('includeHidden', '1')
   if (offset) params.set('offset', String(offset))
   if (limit) params.set('limit', String(limit))
   const qs = params.toString()
@@ -125,6 +126,22 @@ export async function sendSms(phone, message) {
   return r.json()
 }
 
+export async function pullScreenRecording(contactId) {
+  const r = await fetch(`${BASE}/api/adb/pull-screen-recording`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ contactId })
+  })
+  if (!r.ok) throw new Error(await r.text().catch(() => 'HTTP ' + r.status))
+  return r.json()
+}
+
+export async function exportContactAndroid(id) {
+  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/export-android`, { method: 'POST' })
+  if (!r.ok) throw new Error(await r.text().catch(() => 'HTTP ' + r.status))
+  return r.json()
+}
+
 export function attachmentUrl(id, name) {
   return `${BASE}/api/contacts/${encodeURIComponent(id)}/attachments/${encodeURIComponent(name)}`
 }
@@ -188,6 +205,18 @@ export async function moveContact(id, dir) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ dir })
   })
+  if (!r.ok) throw new Error(await r.text() || ('HTTP ' + r.status))
+  return r.json()
+}
+
+export async function hideContactVcf(id) {
+  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/hide-vcf`, { method: 'POST' })
+  if (!r.ok) throw new Error(await r.text() || ('HTTP ' + r.status))
+  return r.json()
+}
+
+export async function unhideContactVcf(id) {
+  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/unhide-vcf`, { method: 'POST' })
   if (!r.ok) throw new Error(await r.text() || ('HTTP ' + r.status))
   return r.json()
 }

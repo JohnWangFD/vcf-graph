@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import QRCode from 'react-qr-code'
-import { fetchAttachments, fetchContact, fetchFolders, fetchLog, hideContactVcf, moveContact, openAttachmentFolder, saveLog, attachmentUrl, smartCall, endCall, sendSms, pullScreenRecording, unhideContactVcf } from '../lib/api.js'
+import { fetchAttachments, fetchContact, fetchFolders, fetchLog, hideContactVcf, moveContact, openAttachmentFolder, saveLog, attachmentUrl, smartCall, endCall, sendSms, pullScreenRecording, exportContactAndroid, unhideContactVcf } from '../lib/api.js'
 import { appendToLog, splitTodoNote } from '../lib/todoNote.js'
 import { fileToSquareJpeg } from '../lib/image.js'
 import { contactToVcardQr } from '../lib/vcard.js'
@@ -113,6 +113,8 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
   const [callMsg, setCallMsg] = useState(null)
   const [endBusy, setEndBusy] = useState('')
   const [pullBusy, setPullBusy] = useState('')
+  const [exportBusy, setExportBusy] = useState(false)
+  const [exportMsg, setExportMsg] = useState(null)
   const [activeCallKey, setActiveCallKey] = useState('')
   const [callLogNote, setCallLogNote] = useState('regular status update')
   const [smsOpen, setSmsOpen] = useState({})
@@ -210,6 +212,8 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
     setCallBusy('')
     setCallMsg(null)
     setEndBusy('')
+    setExportBusy(false)
+    setExportMsg(null)
     setCallLogNote('regular status update')
     pendingCallLogRef.current = null
     setSmsOpen({})
@@ -541,6 +545,28 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
       setCallMsg({ key, ok: false, text: e.message || 'Pull failed' })
     } finally {
       setPullBusy('')
+    }
+  }
+
+  const handleExportAndroid = async () => {
+    const contactId = draft?.uid || draft?.id
+    if (!contactId || exportBusy) return
+    setExportBusy(true)
+    setExportMsg(null)
+    try {
+      const res = await exportContactAndroid(contactId)
+      if (res?.ok) {
+        const msg = res.import_started
+          ? `Pushed ${res.name} and opened import`
+          : `Pushed ${res.name} to ${res.remote_path || '/sdcard/Download/'}${res.import_message ? ` (import not auto-started: ${res.import_message})` : ''}`
+        setExportMsg({ ok: true, text: msg })
+      } else {
+        setExportMsg({ ok: false, text: res?.error || 'Export failed' })
+      }
+    } catch (e) {
+      setExportMsg({ ok: false, text: e.message || 'Export failed' })
+    } finally {
+      setExportBusy(false)
     }
   }
 
@@ -885,9 +911,19 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
           </>
         )}
         {!editing && (
-          <button className="btn sm primary" onClick={() => setEditing(true)}>Edit</button>
+          <>
+            <button className="btn sm primary" onClick={() => setEditing(true)}>Edit</button>
+            <button className="btn sm" onClick={handleExportAndroid} disabled={exportBusy || !(draft?.uid || draft?.id)} title="Convert to vCard 3.0, push to /sdcard/Download/, and open Contacts import">
+              {exportBusy ? 'Exporting…' : 'Push'}
+            </button>
+          </>
         )}
       </div>
+      {exportMsg && (
+        <div className={`hint ${exportMsg.ok ? '' : 'error'}`} style={{ margin: '0 12px 10px', whiteSpace: 'pre-wrap' }}>
+          {exportMsg.text}
+        </div>
+      )}
 
       {editing && vcfMoveOpen && (
         <div className="kv" style={{ marginBottom: 12 }}>

@@ -907,6 +907,35 @@ fn new_contact_from (uid: String, file_path: PathBuf, p: &NewContact) -> Option<
     })
 }
 
+fn fold_vcard_line(line: &str) -> String {
+    let bytes = line.as_bytes();
+    if bytes.len() <= 75 { return format!("{}\r\n", line); }
+    let mut out = String::new();
+    let mut start = 0usize;
+    let mut first = true;
+    while start < bytes.len() {
+        let limit = if first { 75usize } else { 74usize }; // continuation line has leading space
+        let mut end = std::cmp::min(start + limit, bytes.len());
+        while end > start && (end < bytes.len()) && !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            end = std::cmp::min(start + limit, bytes.len());
+            while end < bytes.len() && !line.is_char_boundary(end) { end += 1; }
+        }
+        if !first { out.push(' '); }
+        out.push_str(&line[start..end]);
+        out.push_str("\r\n");
+        start = end;
+        first = false;
+    }
+    out
+}
+
+fn push_v3_line(out: &mut String, line: String) {
+    out.push_str(&fold_vcard_line(&line));
+}
+
 fn serialize_vcard(c: &Contact) -> String {
     let (_family, _given, additional, prefix, suffix) = split_n(&c.n);
     let (first, last) = if !c.first_name.trim().is_empty() || !c.last_name.trim().is_empty() {
@@ -971,6 +1000,56 @@ fn serialize_vcard(c: &Contact) -> String {
     }
     out.push_str(&format!("REV:{}\n", chrono_now()));
     out.push_str("END:VCARD\n");
+    out
+}
+
+fn serialize_vcard_v3(c: &Contact) -> String {
+    let (_family, _given, additional, prefix, suffix) = split_n(&c.n);
+    let (first, last) = if !c.first_name.trim().is_empty() || !c.last_name.trim().is_empty() {
+        (c.first_name.trim().to_string(), c.last_name.trim().to_string())
+    } else {
+        name_parts_from_n_and_fn(&c.n, &c.name)
+    };
+    let fn_name = {
+        let f = compose_fn(&first, &last);
+        if !f.is_empty() { f } else { c.name.trim().to_string() }
+    };
+    let n_value = compose_n(&last, &first, &additional, &prefix, &suffix);
+    let has_n = !last.is_empty() || !first.is_empty() || !additional.is_empty() || !prefix.is_empty() || !suffix.is_empty();
+
+    let mut out = String::new();
+    push_v3_line(&mut out, "BEGIN:VCARD".to_string());
+    push_v3_line(&mut out, "VERSION:3.0".to_string());
+    push_v3_line(&mut out, format!("UID:{}", c.uid));
+    push_v3_line(&mut out, format!("FN:{}", fn_name));
+    if !c.nickname.is_empty() { push_v3_line(&mut out, format!("NICKNAME:{}", c.nickname)); }
+    if !c.categories.is_empty() { push_v3_line(&mut out, format!("CATEGORIES:{}", c.categories.join(","))); }
+    if has_n { push_v3_line(&mut out, format!("N:{}", n_value)); }
+    if !c.org.is_empty() || !c.dept.is_empty() {
+        if c.dept.is_empty() { push_v3_line(&mut out, format!("ORG:{}", c.org)); }
+        else { push_v3_line(&mut out, format!("ORG:{};{}", c.org, c.dept)); }
+    }
+    if !c.title.is_empty() { push_v3_line(&mut out, format!("TITLE:{}", c.title)); }
+    if !c.role.is_empty() { push_v3_line(&mut out, format!("ROLE:{}", c.role)); }
+    for e in &c.emails { push_v3_line(&mut out, format!("EMAIL;TYPE={}:{}", e.r#type.to_uppercase(), e.value)); }
+    for ph in &c.phones { push_v3_line(&mut out, format!("TEL;TYPE={}:{}", ph.r#type.to_uppercase(), ph.value)); }
+    for a in &c.addresses { push_v3_line(&mut out, format!("ADR;TYPE={}:{}", a.r#type.to_uppercase(), a.value)); }
+    if !c.bday.is_empty() { push_v3_line(&mut out, format!("BDAY:{}", c.bday)); }
+    if !c.anniversary.is_empty() { push_v3_line(&mut out, format!("ANNIVERSARY:{}", c.anniversary)); }
+    if !c.note.is_empty() { push_v3_line(&mut out, format!("NOTE:{}", c.note.replace('\n', "\\n"))); }
+    if !c.url.is_empty() { push_v3_line(&mut out, format!("URL:{}", c.url)); }
+    for r in &c.related { push_v3_line(&mut out, format!("RELATED:{}", r)); }
+    for pf in &c.private_fields {
+        let key = pf.key.trim().to_uppercase();
+        let value = pf.value.trim();
+        if !key.is_empty() && !value.is_empty() { push_v3_line(&mut out, format!("{}:{}", key, value)); }
+    }
+    if let (Some(b64), Some(ty)) = (&c.photo_b64, &c.photo_type) {
+        push_v3_line(&mut out, format!("PHOTO;ENCODING=b;TYPE={}:{}", ty.to_uppercase(), b64));
+    }
+    for e in &c.extras { push_v3_line(&mut out, e.clone()); }
+    push_v3_line(&mut out, format!("REV:{}", chrono_now()));
+    push_v3_line(&mut out, "END:VCARD".to_string());
     out
 }
 
@@ -3262,6 +3341,79 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
             st.db.remove(&id);
             st.db.insert(updated.uid.clone(), updated.clone());
             return Ok(json_response(StatusCode::OK, &updated));
+        }
+
+        // POST /api/contacts/:id/export-android
+        if method == Method::POST && rest.ends_with("/export-android") && rest.len() > "/export-android".len() {
+            let id = urldecode(rest[..rest.len() - "/export-android".len()].trim_end_matches('/'));
+            let contact = {
+                let st = state.lock().unwrap();
+                let Some(c) = st.db.get(&id).cloned() else { return Ok(not_found()); };
+                c
+            };
+            let v3 = serialize_vcard_v3(&contact);
+            let sanitize = |raw: &str, fallback: &str, max: usize| -> String {
+                let mut s: String = raw.trim().chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' }).collect();
+                while s.contains("__") { s = s.replace("__", "_"); }
+                let s = s.trim_matches('_').to_string();
+                let mut out = if s.is_empty() { fallback.to_string() } else { s };
+                if out.len() > max { out.truncate(max); }
+                out
+            };
+            let fn_part = sanitize(&contact.name, "contact", 60);
+            let uid_part = sanitize(&contact.uid, "no-uid", 64);
+            let file_name = format!("{}-{}.vcf", fn_part, uid_part);
+            let tmp = std::env::temp_dir().join(format!("vcfgraph-{}-{}", std::process::id(), file_name));
+            if let Err(e) = std::fs::write(&tmp, v3.as_bytes()) {
+                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": false, "error": format!("write temp vcf failed: {}", e) })));
+            }
+            let remote = format!("/sdcard/Download/{}", file_name);
+            let push = std::process::Command::new("adb").args(["push", &tmp.to_string_lossy(), &remote]).output();
+            let _ = std::fs::remove_file(&tmp);
+            match push {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let msg = if !stderr.is_empty() { stderr } else { stdout };
+                    return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": false, "error": format!("adb push failed: {}", msg) })));
+                }
+                Err(e) => {
+                    return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": false, "error": format!("adb failed: {}", e) })));
+                }
+            }
+            let mut encoded_name = String::new();
+            for b in file_name.bytes() {
+                match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => encoded_name.push(b as char),
+                    _ => encoded_name.push_str(&format!("%{:02X}", b)),
+                }
+            }
+            let uri = format!("content://com.android.externalstorage.documents/document/primary%3ADownload%2F{}", encoded_name);
+            let import = std::process::Command::new("adb")
+                .args(["shell", "am", "start", "-a", "android.intent.action.VIEW", "-t", "text/vcard", "-d", &uri, "--grant-read-uri-permission"])
+                .output();
+            let (import_ok, import_msg) = match import {
+                Ok(out) if out.status.success() => {
+                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    (true, stdout)
+                }
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    let msg = if !stderr.is_empty() { stderr } else { stdout };
+                    (false, msg)
+                }
+                Err(e) => (false, format!("adb failed: {}", e)),
+            };
+            return Ok(json_response(StatusCode::OK, &serde_json::json!({
+                "ok": true,
+                "pushed": true,
+                "import_started": import_ok,
+                "name": file_name,
+                "remote_path": remote,
+                "import_message": import_msg,
+            })));
         }
 
         // POST /api/contacts/:id/hide-vcf
