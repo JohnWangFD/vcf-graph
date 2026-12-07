@@ -57,9 +57,32 @@ Stop with `pkill -x vcfgraph` and `pkill -f "node .*vite"`.
 ## Config / env
 
 - `--dir PATH` / `VCFGRAPH_DIR` (fallback: `KINGRAPH_DIR`) selects the vault root.
+- `--host HOST` sets the listen address (default: `127.0.0.1`; use `0.0.0.0` for LAN/remote access).
+- `--port PORT` sets the listen port (default: `8090`, `0` = auto).
 - Saved root: `~/.config/vcfgraph/config.json` (fallback read: `~/.config/kingraph/config.json`).
 - Layout cache: `~/.cache/vcfgraph/positions-<hash>.json` (fallback read: old `kingraph` cache).
 - `VCFGRAPH_DIST` (fallback: `KINGRAPH_DIST`) can point to frontend dist.
+
+## Remote access
+
+By default vcfgraph listens on `127.0.0.1` (local only). For access from another computer:
+
+```bash
+vcfgraph --dir /path/to/vcards --host 0.0.0.0 --port 8090
+```
+
+Then open `http://<server-ip>:8090` and allow the port through the firewall if needed:
+
+```bash
+sudo ufw allow 8090/tcp
+```
+
+Security note: vcfgraph has no authentication. Only expose it on trusted networks, or prefer an SSH tunnel:
+
+```bash
+ssh -L 8090:127.0.0.1:8090 user@SERVER_IP
+# then open http://127.0.0.1:8090 locally
+```
 
 ## Tests
 

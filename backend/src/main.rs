@@ -303,7 +303,11 @@ fn unescape_vcard_text(s: &str) -> String {
 
 fn parse_vcard(path: &PathBuf) -> Option<Contact> {
     let raw = fs::read_to_string(path).ok()?;
-    let lines = unfold_lines(&raw);
+    parse_vcard_str(&raw, path.as_path())
+}
+
+fn parse_vcard_str(raw: &str, path: &Path) -> Option<Contact> {
+    let lines = unfold_lines(raw);
 
     let mut uid = String::new();
     let mut n = String::new();
@@ -694,16 +698,18 @@ struct CliArgs {
     dir: Option<String>,
     dist: Option<String>,
     open: bool,
+    host: Option<String>,
     port: Option<u16>,
     browser_args: Option<String>,
 }
 
 fn usage() -> String {
-    "usage: vcfgraph [--dir PATH] [--dist DIR] [--open] [--port PORT] [--browser-args ARGS] [PATH]\n\n\
+    "usage: vcfgraph [--dir PATH] [--dist DIR] [--open] [--host HOST] [--port PORT] [--browser-args ARGS] [PATH]\n\n\
      Scans PATH recursively for .vcf cards. Without an argument it uses\n\
      $VCFGRAPH_DIR (or $KINGRAPH_DIR), then the last used folder, then ~/Contacts.\n\
      --dist DIR          Serve frontend static files from DIR ($VCFGRAPH_DIST or $KINGRAPH_DIST).\n\
      --open              Open the UI in an independent app window (falls back to default browser).\n\
+     --host HOST         Listen address (default: 127.0.0.1; use 0.0.0.0 for LAN/remote access).\n\
      --port PORT         Listen port (default: 8090, 0 = auto).\n\
      --browser-args ARGS Extra args passed to Chromium/Chrome when --open is used.\n"
         .to_string()
@@ -735,6 +741,13 @@ fn parse_cli_args() -> Result<CliArgs, String> {
             out.dist = Some(v.to_string());
         } else if a == "--open" {
             out.open = true;
+        } else if a == "--host" {
+            let Some(v) = args.get(i + 1) else { return Err(format!("--host needs an address\n\n{}", usage())); };
+            out.host = Some(v.clone());
+            i += 2;
+            continue;
+        } else if let Some(v) = a.strip_prefix("--host=") {
+            out.host = Some(v.to_string());
         } else if a == "--port" {
             let Some(v) = args.get(i + 1) else { return Err(format!("--port needs a number\n\n{}", usage())); };
             out.port = Some(v.parse::<u16>().map_err(|_| format!("invalid port: {}\n\n{}", v, usage()))?);
@@ -2270,11 +2283,16 @@ async fn main() {
     let state_clone = state.clone();
 
     let requested_port = cli.port.unwrap_or(8090);
-    let mut bind_addr = SocketAddr::from(([127, 0, 0, 1], requested_port));
+    let host = cli.host.clone().unwrap_or_else(|| "127.0.0.1".to_string());
+    let host_ip: std::net::IpAddr = host.parse().unwrap_or_else(|_| {
+        eprintln!("invalid --host: {}", host);
+        std::process::exit(2);
+    });
+    let mut bind_addr = SocketAddr::from((host_ip, requested_port));
     let builder = match Server::try_bind(&bind_addr) {
         Ok(b) => b,
-        Err(_) if cli.port.is_none() || cli.port == Some(8090) => {
-            bind_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        Err(_) if (cli.port.is_none() || cli.port == Some(8090)) && host_ip.is_loopback() => {
+            bind_addr = SocketAddr::from((host_ip, 0));
             Server::try_bind(&bind_addr).unwrap_or_else(|e| { eprintln!("bind error: {}", e); std::process::exit(1); })
         }
         Err(e) => { eprintln!("bind error: {}", e); std::process::exit(1); }
@@ -2285,7 +2303,8 @@ async fn main() {
     start_heartbeat_monitor(state.clone());
 
     if cli.open {
-        let url = format!("http://{}/", addr);
+        let open_host = if addr.ip().is_unspecified() { "127.0.0.1".to_string() } else { addr.ip().to_string() };
+        let url = format!("http://{}:{}/", open_host, addr.port());
         let browsers = [
             "chromium",
             "chromium-browser",
@@ -3341,6 +3360,111 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
             st.db.remove(&id);
             st.db.insert(updated.uid.clone(), updated.clone());
             return Ok(json_response(StatusCode::OK, &updated));
+        }
+
+        // GET/PUT /api/contacts/:id/source
+        if let Some(id_part) = rest.strip_suffix("/source") {
+            let id = urldecode(id_part.trim_end_matches('/'));
+            if method == Method::GET {
+                let (file_path, uid) = {
+                    let st = state.lock().unwrap();
+                    let Some(c) = st.db.get(&id) else { return Ok(not_found()); };
+                    (c.file_path.clone(), c.uid.clone())
+                };
+                let source = match fs::read_to_string(&file_path) {
+                    Ok(s) => s,
+                    Err(e) => return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("read error: {}", e))),
+                };
+                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "id": uid, "uid": uid, "file_path": file_path, "source": source })));
+            }
+            if method == Method::PUT {
+                let body_bytes = hyper::body::to_bytes(req.into_body()).await.unwrap_or_default();
+                #[derive(Deserialize)]
+                struct SourceBody { source: String }
+                let body: SourceBody = match serde_json::from_slice(&body_bytes) {
+                    Ok(b) => b,
+                    Err(_) => return Ok(text_response(StatusCode::BAD_REQUEST, "bad json")),
+                };
+                let source = body.source;
+                if source.trim().is_empty() {
+                    return Ok(text_response(StatusCode::BAD_REQUEST, "empty vcf source"));
+                }
+                let upper = source.to_uppercase();
+                if !upper.contains("BEGIN:VCARD") || !upper.contains("END:VCARD") {
+                    return Ok(text_response(StatusCode::BAD_REQUEST, "invalid vcf format: missing BEGIN:VCARD/END:VCARD"));
+                }
+                let (existing, base) = {
+                    let st = state.lock().unwrap();
+                    let Some(c) = st.db.get(&id).cloned() else { return Ok(not_found()); };
+                    (c, st.start.clone())
+                };
+                let old_path = PathBuf::from(&existing.file_path);
+                let Some(parsed) = parse_vcard_str(&source, &old_path) else {
+                    return Ok(text_response(StatusCode::BAD_REQUEST, "invalid vcf format"));
+                };
+                let new_uid = parsed.uid.trim().to_string();
+                if new_uid.is_empty() {
+                    return Ok(text_response(StatusCode::BAD_REQUEST, "invalid vcf: missing UID"));
+                }
+                if !is_valid_vcard_date(&parsed.bday) || !is_valid_vcard_date(&parsed.anniversary) {
+                    return Ok(text_response(StatusCode::BAD_REQUEST, "invalid vcf date format"));
+                }
+                let mut st = state.lock().unwrap();
+                // re-check existing under lock
+                let Some(existing2) = st.db.get(&id).cloned() else { return Ok(not_found()); };
+                let old_path = PathBuf::from(&existing2.file_path);
+                let uid_changed = new_uid != id;
+                let new_path = if uid_changed {
+                    old_path.parent().unwrap_or(base.as_path()).join(format!("{}.vcf", new_uid))
+                } else {
+                    old_path.clone()
+                };
+                if uid_changed {
+                    if let Err(e) = safe_attachment_name(&new_uid) {
+                        return Ok(text_response(StatusCode::BAD_REQUEST, &format!("invalid uid: {}", e)));
+                    }
+                    if st.db.contains_key(&new_uid) {
+                        return Ok(text_response(StatusCode::CONFLICT, "uid already exists"));
+                    }
+                    if new_path.exists() {
+                        return Ok(text_response(StatusCode::CONFLICT, "vcf file already exists for new uid"));
+                    }
+                    let new_att = person_attachments_dir(&base, &new_uid);
+                    if new_att.exists() {
+                        return Ok(text_response(StatusCode::CONFLICT, "attachment folder already exists for new uid"));
+                    }
+                }
+                if let Some(parent) = new_path.parent() { let _ = std::fs::create_dir_all(parent); }
+                let tmp = new_path.with_extension("vcf.tmp");
+                if let Err(e) = fs::write(&tmp, source.as_bytes()) {
+                    return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("write error: {}", e)));
+                }
+                if let Err(e) = fs::rename(&tmp, &new_path) {
+                    let _ = fs::remove_file(&tmp);
+                    return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("write error: {}", e)));
+                }
+                if uid_changed {
+                    if let Err(e) = move_attachments_dir(&base, &id, &new_uid) {
+                        let _ = fs::remove_file(&new_path);
+                        return Ok(text_response(StatusCode::CONFLICT, &format!("attachment move failed: {}", e)));
+                    }
+                    if old_path != new_path {
+                        if let Err(e) = fs::remove_file(&old_path) {
+                            let _ = fs::remove_file(&new_path);
+                            let _ = move_attachments_dir(&base, &new_uid, &id);
+                            return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("old vcf remove failed: {}", e)));
+                        }
+                    }
+                    st.db.remove(&id);
+                }
+                let Some(updated) = parse_vcard(&new_path) else {
+                    return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, "saved but reparse failed"));
+                };
+                st.db.remove(&id);
+                st.db.insert(updated.uid.clone(), updated.clone());
+                return Ok(json_response(StatusCode::OK, &updated));
+            }
+            return Ok(text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"));
         }
 
         // POST /api/contacts/:id/export-android
