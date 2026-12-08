@@ -31,6 +31,10 @@ pub struct CompactContact {
     #[serde(default)]
     pub has_uid: bool,
     pub name: String,
+    #[serde(default)]
+    pub first_name: String,
+    #[serde(default)]
+    pub last_name: String,
     pub nickname: String,
     pub org: String,
     pub title: String,
@@ -1289,10 +1293,10 @@ fn attachment_log_info(vault_root: &Path, uid: &str) -> (PathBuf, serde_json::Va
     };
     let log = if path.is_file() {
         let content = std::fs::read_to_string(&path).unwrap_or_default();
-        let collapsed: String = content.split_whitespace().collect::<Vec<_>>().join(" ");
         let preview = {
-            let mut it = collapsed.chars();
-            let s: String = it.by_ref().take(200).collect();
+            let mut it = content.chars();
+            let s: String = it.by_ref().take(400).collect();
+            let s = s.trim_end().to_string();
             if it.next().is_some() { format!("{}…", s) } else { s }
         };
         let meta = std::fs::metadata(&path).ok();
@@ -2070,6 +2074,8 @@ fn to_compact(c: &Contact) -> CompactContact {
         uid: c.uid.clone(),
         has_uid: c.has_uid,
         name: c.name.clone(),
+        first_name: c.first_name.clone(),
+        last_name: c.last_name.clone(),
         nickname: c.nickname.clone(),
         org: c.org.clone(),
         title: c.title.clone(),
@@ -2574,6 +2580,89 @@ fn dumpsys_telephony_registry() -> Result<String, String> {
         return Err(format!("adb dumpsys failed: {}", msg));
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn normalize_phone_for_match(s: &str) -> String {
+    let mut digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    // ignore common country code prefixes for matching
+    for prefix in ["0086", "86"] {
+        if digits.len() > prefix.len() + 4 && digits.starts_with(prefix) {
+            digits = digits[prefix.len()..].to_string();
+            break;
+        }
+    }
+    digits
+}
+
+fn phone_matches(contact_phones: &[Phone], row_number: &str) -> bool {
+    let row = normalize_phone_for_match(row_number);
+    if row.is_empty() { return false; }
+    for p in contact_phones {
+        let c = normalize_phone_for_match(&p.value);
+        if c.is_empty() { continue; }
+        if c == row { return true; }
+        // suffix match (handles missing/extra country code)
+        let min_len = c.len().min(row.len());
+        if min_len >= 7 && (c.ends_with(&row[row.len().saturating_sub(min_len)..]) || row.ends_with(&c[c.len().saturating_sub(min_len)..])) {
+            // stricter: require the shorter to be suffix of longer when >=7
+            let (shorter, longer) = if c.len() <= row.len() { (&c, &row) } else { (&row, &c) };
+            if longer.ends_with(shorter) { return true; }
+        }
+    }
+    false
+}
+
+fn parse_call_log_rows(text: &str) -> Vec<std::collections::HashMap<String, String>> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if !line.starts_with("Row:") { continue; }
+        // format: Row: 0 _id=1, number=..., date=...
+        let rest = line.splitn(2, ' ').nth(1).unwrap_or("");
+        let rest = rest.splitn(2, ' ').nth(1).unwrap_or(rest); // skip row index
+        let mut map = std::collections::HashMap::new();
+        for part in rest.split(", ") {
+            if let Some((k, v)) = part.split_once('=') {
+                map.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+        if !map.is_empty() { out.push(map); }
+    }
+    out
+}
+
+fn format_call_timestamp(ms: i64) -> (String, String) {
+    let secs = ms / 1000;
+    // Use system date for local time + ISO week. Timestamp is numeric (safe).
+    let out = std::process::Command::new("date")
+        .args(["-d", &format!("@{}", secs), "+%Y-%m-%d|W%V-%u|%H:%M:%S"])
+        .output();
+    if let Ok(o) = out {
+        if o.status.success() {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let mut parts = s.splitn(3, '|');
+            let ymd = parts.next().unwrap_or("").to_string();
+            let week = parts.next().unwrap_or("W??-?").to_string();
+            let hms = parts.next().unwrap_or("00:00:00").to_string();
+            if !ymd.is_empty() {
+                return (format!("{} ({})", ymd, week), hms);
+            }
+        }
+    }
+    ("1970-01-01 (W01-4)".to_string(), "00:00:00".to_string())
+}
+
+fn call_type_name(t: &str) -> &str {
+    match t.trim() {
+        "1" => "INCOMING",
+        "2" => "OUTGOING",
+        "3" => "MISSED",
+        "4" => "VOICEMAIL",
+        "5" => "REJECTED",
+        "6" => "BLOCKED",
+        "7" => "ANSWERED_EXTERNALLY",
+        _ => "UNKNOWN",
+    }
 }
 
 async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hyper::Error> {
@@ -3466,6 +3555,96 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
                 return Ok(json_response(StatusCode::OK, &updated));
             }
             return Ok(text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"));
+        }
+
+        // POST /api/contacts/:id/call-log-import
+        if method == Method::POST && rest.ends_with("/call-log-import") && rest.len() > "/call-log-import".len() {
+            let id = urldecode(rest[..rest.len() - "/call-log-import".len()].trim_end_matches('/'));
+            let (base, contact) = {
+                let st = state.lock().unwrap();
+                let Some(c) = st.db.get(&id).cloned() else { return Ok(not_found()); };
+                (st.start.clone(), c)
+            };
+            let uid = contact.uid.trim().to_string();
+            if uid.is_empty() || !contact.has_uid {
+                return Ok(json_response(StatusCode::BAD_REQUEST, &serde_json::json!({ "ok": false, "error": "Contact has no UID" })));
+            }
+            if contact.phones.is_empty() {
+                return Ok(json_response(StatusCode::BAD_REQUEST, &serde_json::json!({ "ok": false, "error": "Contact has no phone numbers" })));
+            }
+
+            let output = std::process::Command::new("adb")
+                .args(["shell", "content", "query", "--uri", "content://call_log/calls"])
+                .output();
+            let output = match output {
+                Ok(o) => o,
+                Err(e) => return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": false, "error": format!("adb failed: {}", e) }))),
+            };
+            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            if !output.status.success() {
+                let msg = if stderr.trim().is_empty() { stdout.trim().to_string() } else { stderr.trim().to_string() };
+                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": false, "error": format!("adb call log query failed: {}", msg) })));
+            }
+
+            let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+            let week_ago_ms = now_ms - 7_i64 * 24 * 60 * 60 * 1000;
+            let rows = parse_call_log_rows(&stdout);
+
+            let mut matched_lines: Vec<String> = Vec::new();
+            for row in &rows {
+                let number = row.get("number").cloned().unwrap_or_default();
+                if !phone_matches(&contact.phones, &number) { continue; }
+                let date_ms = row.get("date").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+                if date_ms < week_ago_ms || date_ms > now_ms + 5 * 60 * 1000 { continue; }
+                let (date_prefix, hms) = format_call_timestamp(date_ms);
+                let call_type = row.get("type").map(|v| call_type_name(v)).unwrap_or("UNKNOWN");
+                let duration = row.get("duration").cloned().unwrap_or_else(|| "0".to_string());
+                let name = row.get("name").cloned().unwrap_or_default();
+                let mut detail = format!("call_log type={} number={} duration={}s time={}", call_type, number, duration, hms);
+                if !name.is_empty() && name != "NULL" { detail.push_str(&format!(" name={}", name)); }
+                matched_lines.push(format!("- [x] {} {}", date_prefix, detail));
+            }
+
+            if matched_lines.is_empty() {
+                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": true, "imported": 0, "matched": 0, "scanned": rows.len(), "message": "No matching calls in last 7 days" })));
+            }
+
+            let dir = person_attachments_dir(&base, &uid);
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                return Ok(json_response(StatusCode::INTERNAL_SERVER_ERROR, &serde_json::json!({ "ok": false, "error": format!("folder error: {}", e) })));
+            }
+            let log_path = dir.join("log.md");
+            let legacy = dir.join("note.md");
+            let read_path = if log_path.exists() { log_path.clone() } else if legacy.exists() { legacy.clone() } else { log_path.clone() };
+            let existing = std::fs::read_to_string(&read_path).unwrap_or_default();
+            let mut new_lines: Vec<String> = Vec::new();
+            for line in &matched_lines {
+                if !existing.contains(line) { new_lines.push(line.clone()); }
+            }
+            if new_lines.is_empty() {
+                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": true, "imported": 0, "matched": matched_lines.len(), "scanned": rows.len(), "message": "No new call log lines (all duplicates)" })));
+            }
+            let mut out = existing;
+            if !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
+            out.push_str(&new_lines.join("\n"));
+            out.push('\n');
+            let tmp = log_path.with_extension("md.tmp");
+            if let Err(e) = std::fs::write(&tmp, out.as_bytes()) {
+                return Ok(json_response(StatusCode::INTERNAL_SERVER_ERROR, &serde_json::json!({ "ok": false, "error": format!("write error: {}", e) })));
+            }
+            if let Err(e) = std::fs::rename(&tmp, &log_path) {
+                let _ = std::fs::remove_file(&tmp);
+                return Ok(json_response(StatusCode::INTERNAL_SERVER_ERROR, &serde_json::json!({ "ok": false, "error": format!("write error: {}", e) })));
+            }
+
+            return Ok(json_response(StatusCode::OK, &serde_json::json!({
+                "ok": true,
+                "imported": new_lines.len(),
+                "matched": matched_lines.len(),
+                "scanned": rows.len(),
+                "message": format!("Imported {} call log line(s)", new_lines.len())
+            })));
         }
 
         // POST /api/contacts/:id/export-android

@@ -348,6 +348,7 @@ export default function GraphView({
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)
 
       const q = String(searchRef.current || '').trim().toLowerCase()
+      const qCompact = q.replace(/\s+/g, '')
       const focusId = state.hovered || state.selected
       const focusNeighbors = state.hovered ? state.hoveredNeighbors : state.selectedNeighbors
       const bbox = getVisibleBbox()
@@ -394,7 +395,8 @@ export default function GraphView({
         let matchSearch = false
         if (q) {
           const hay = (attr.kind==='person' ? `${attr.label||''} ${attr.org||''} ${attr.title||''} ${attr.nickname||''} ${(attr.categories||[]).join(' ')}` : `${attr.name||attr.label||''} ${id}`).toLowerCase()
-          matchSearch = hay.includes(q)
+          const hayCompact = hay.replace(/\s+/g, '')
+          matchSearch = hay.includes(q) || (qCompact && hayCompact.includes(qCompact))
           if (!matchSearch && focusId && !focusNeighbors.has(id)) { color = hexToRgba('#d7dee7',0.8); labelVisible=false }
           if (!matchSearch && !focusId) { color = hexToRgba('#d7dee7',0.8); labelVisible=false }
         } else if (focusId && !focusNeighbors.has(id)) {
@@ -474,14 +476,15 @@ export default function GraphView({
       }
 
       // Labels: categories inside the circle, persons below the node
-      const q = String(searchRef.current || '').trim().toLowerCase()
+      // reuse q/qCompact from above
       // Effective fill for a category, mirroring the node-pass overrides so the
       // ink colour always matches what is actually painted.
       const catFill = (id, attr) => {
         const dim = '#d7dee7'
         if (q) {
           const hay = `${attr.name || attr.label || ''} ${id}`.toLowerCase()
-          if (!hay.includes(q)) return dim
+          const hayCompact = hay.replace(/\s+/g, '')
+          if (!(hay.includes(q) || (qCompact && hayCompact.includes(qCompact)))) return dim
         } else if (focusId && !neighbors.has(id)) {
           return dim
         }
@@ -498,7 +501,7 @@ export default function GraphView({
         let show = isCat || cam.ratio < 1.3
         const isFocus = focusId && (id===focusId || neighbors.has(id))
         if (id===sel || id===hov) show = true
-        if (q) { const hay=(attr.kind==='person'?`${attr.label||''} ${attr.org||''} ${attr.title||''} ${attr.nickname||''} ${(attr.categories||[]).join(' ')}`:`${attr.name||attr.label||''}`).toLowerCase(); if(hay.includes(q)) show=true }
+        if (q) { const hay=(attr.kind==='person'?`${attr.label||''} ${attr.org||''} ${attr.title||''} ${attr.nickname||''} ${(attr.categories||[]).join(' ')}`:`${attr.name||attr.label||''}`).toLowerCase(); const hayCompact = hay.replace(/\s+/g, ''); if(hay.includes(q) || (qCompact && hayCompact.includes(qCompact))) show=true }
         if (!show) continue
         const sx = ((attr.x - cam.x) / ratio) + w/2
         const sy = ((attr.y - cam.y) / ratio) + h/2

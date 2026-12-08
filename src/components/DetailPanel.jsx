@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import QRCode from 'react-qr-code'
-import { fetchAttachments, fetchContact, fetchFolders, fetchLog, hideContactVcf, moveContact, openAttachmentFolder, saveLog, attachmentUrl, smartCall, endCall, sendSms, pullScreenRecording, exportContactAndroid, unhideContactVcf, fetchContactSource, saveContactSource } from '../lib/api.js'
+import { fetchAttachments, fetchContact, fetchFolders, fetchLog, hideContactVcf, moveContact, openAttachmentFolder, saveLog, attachmentUrl, smartCall, endCall, sendSms, pullScreenRecording, exportContactAndroid, unhideContactVcf, fetchContactSource, saveContactSource, importCallLog } from '../lib/api.js'
 import { appendToLog, splitTodoNote } from '../lib/todoNote.js'
 import { fileToSquareJpeg } from '../lib/image.js'
 import { contactToVcardQr } from '../lib/vcard.js'
+import { todayTodoTemplate } from '../lib/dates.js'
 import CategoryPicker from './CategoryPicker.jsx'
 
 const PHONETIC_PRIVATE_FIELDS = [
@@ -115,6 +116,8 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
   const [pullBusy, setPullBusy] = useState('')
   const [exportBusy, setExportBusy] = useState(false)
   const [exportMsg, setExportMsg] = useState(null)
+  const [callLogBusy, setCallLogBusy] = useState(false)
+  const [callLogMsg, setCallLogMsg] = useState(null)
   const [sourceOpen, setSourceOpen] = useState(false)
   const [sourceDraft, setSourceDraft] = useState('')
   const [sourcePath, setSourcePath] = useState('')
@@ -219,6 +222,8 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
     setEndBusy('')
     setExportBusy(false)
     setExportMsg(null)
+    setCallLogBusy(false)
+    setCallLogMsg(null)
     setSourceOpen(false)
     setSourceDraft('')
     setSourcePath('')
@@ -424,6 +429,22 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
     return () => window.removeEventListener('keydown', onKey)
   }, [logOpen, logSaving, saveLogHandler])
 
+  const insertNoteTemplate = () => {
+    const tpl = todayTodoTemplate()
+    setNoteMsg(null)
+    if (!noteEditing) {
+      const base = String(draft?.note || '').replace(/\\n/g, '\n')
+      const next = base && !base.endsWith('\n') ? base + '\n' + tpl : (base || '') + tpl
+      setNoteDraftText(next)
+      setNoteEditing(true)
+      return
+    }
+    setNoteDraftText(prev => {
+      const base = String(prev || '')
+      return base && !base.endsWith('\n') ? base + '\n' + tpl : base + tpl
+    })
+  }
+
   const saveViewNote = async () => {
     if (!draft) return
     const { keepNote, moveToLog } = splitTodoNote(noteDraftText)
@@ -458,6 +479,25 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
       setNoteMsg({ ok: false, text: e.message || 'Failed to save note' })
     } finally {
       setNoteBusy(false)
+    }
+  }
+
+  const importCallLogHandler = async () => {
+    if (!draft?.uid || callLogBusy) return
+    setCallLogBusy(true)
+    setCallLogMsg(null)
+    try {
+      const res = await importCallLog(draft.uid)
+      if (res?.ok) {
+        await loadAttachments(draft.uid)
+        setCallLogMsg({ ok: true, text: res.message || `Imported ${res.imported || 0} line(s)` })
+      } else {
+        setCallLogMsg({ ok: false, text: res?.error || 'Call log import failed' })
+      }
+    } catch (e) {
+      setCallLogMsg({ ok: false, text: e.message || 'Call log import failed' })
+    } finally {
+      setCallLogBusy(false)
     }
   }
 
@@ -712,13 +752,19 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
       ) : (
         <>
           <div className="btn-row" style={{ marginBottom: 8 }}>
+            {!selectedCategory && (
+              <button className="btn sm" onClick={importCallLogHandler} disabled={!draft?.uid || callLogBusy} title="Import matching Android call logs (last 7 days)">
+                {callLogBusy ? 'Importing…' : 'Call log'}
+              </button>
+            )}
             <button className="btn sm" onClick={openLog}>Edit log</button>
             <button className="btn sm" onClick={openFolderHandler}>Open folder</button>
             <button className="btn sm" onClick={() => loadAttachments(attachmentOwnerId)} disabled={attLoading}>{attLoading ? '…' : 'Refresh'}</button>
           </div>
           {attachments?.log?.exists && (
-            <div className="note-preview" title="log.md preview">{attachments.log.preview || '(empty log)'}</div>
+            <div className="note-preview" title="log.md preview" style={{ whiteSpace: 'pre-wrap' }}>{attachments.log.preview || '(empty log)'}</div>
           )}
+          {callLogMsg && <div className={`call-msg ${callLogMsg.ok ? 'ok' : 'err'}`} style={{ marginBottom: 6 }}>{callLogMsg.text}</div>}
           {attError && <div className="photo-error">{attError}</div>}
           {!logOpen && logError && <div className="photo-error">{logError}</div>}
           {logOpen && (
@@ -1334,16 +1380,17 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
             </div>
           )}
           <div className="kv">
-            <h4>Note</h4>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+              <h4 style={{ margin: 0 }}>Note</h4>
+              {!noteEditing && (
+                <button className="btn sm" onClick={() => { setNoteDraftText(String(draft.note || '').replace(/\\n/g, '\n')); setNoteMsg(null); setNoteEditing(true) }}>Edit</button>
+              )}
+              <button className="btn sm" onClick={insertNoteTemplate} title="Insert today todo template">Template</button>
+            </div>
             {!noteEditing ? (
-              <>
-                <div className="note" style={{ marginBottom: 8, minHeight: 24 }}>
-                  {String(draft.note || '').replace(/\\n/g, '\n') || <span className="hint">No todo items. Click Edit to add.</span>}
-                </div>
-                <div className="btn-row">
-                  <button className="btn sm" onClick={() => { setNoteDraftText(String(draft.note || '').replace(/\\n/g, '\n')); setNoteMsg(null); setNoteEditing(true) }}>Edit</button>
-                </div>
-              </>
+              <div className="note" style={{ minHeight: 24 }}>
+                {String(draft.note || '').replace(/\\n/g, '\n') || <span className="hint">No todo items. Click Edit to add.</span>}
+              </div>
             ) : (
               <div className="note-editor">
                 <textarea

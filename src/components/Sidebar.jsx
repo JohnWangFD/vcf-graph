@@ -22,20 +22,34 @@ export default function Sidebar ({
   const upcomingTodos = useMemo(() => extractUpcomingTodos(contacts || []), [contacts])
   const searchResults = useMemo(() => {
     const q = search.trim().toLowerCase()
+    const qCompact = q.replace(/\s+/g, '')
     const qPhone = (search || '').replace(/[^\d+]/g, '')
     const qTerms = q.split(/\s+/).filter(Boolean)
     if (!q) return []
     const match = (c) => {
+      const first = (c.first_name || '').trim()
+      const last = (c.last_name || '').trim()
       const hay = [
         c.name, c.nickname, c.org, c.title, c.note,
-        c.uid, c.id,
+        c.uid, c.id, c.first_name, c.last_name,
         ...(c.categories || []),
         ...(c.emails || []).map(e => e.value),
         ...(c.phones || []).map(p => p.value),
         ...(c.addresses || []).map(a => a.value),
         ...(c.private_fields || []).flatMap(f => [f.key, f.value]),
       ].filter(Boolean).join(' ').toLowerCase()
-      if (hay.includes(q)) return true
+      const hayCompact = hay.replace(/\s+/g, '')
+      if (hay.includes(q) || (qCompact && hayCompact.includes(qCompact))) return true
+      // Support Chinese/Western name order with or without space: last+first and first+last
+      if (qCompact && (last || first)) {
+        const nameCombos = [
+          `${last}${first}`,
+          `${first}${last}`,
+          `${last} ${first}`,
+          `${first} ${last}`,
+        ].map(s => s.toLowerCase().replace(/\s+/g, '')).filter(Boolean)
+        if (nameCombos.some(n => n.includes(qCompact) || qCompact.includes(n) || n === qCompact)) return true
+      }
       if (qPhone) return (c.phones || []).some(p => (p.value || '').replace(/[^\d+]/g, '').includes(qPhone))
       // Combined phonetic name search: match terms across X-PHONETIC-LAST-NAME + X-PHONETIC-FIRST-NAME in either order
       const pf = c.private_fields || []
@@ -43,11 +57,28 @@ export default function Sidebar ({
       const pFirst = (pf.find(f => String(f.key || '').toUpperCase() === 'X-PHONETIC-FIRST-NAME')?.value || '').toLowerCase()
       if (pLast || pFirst) {
         const phoneticHay = `${pLast} ${pFirst} ${pFirst} ${pLast}`.trim()
-        if (qTerms.length > 0 && qTerms.every(t => phoneticHay.includes(t))) return true
+        const phoneticCompact = phoneticHay.replace(/\s+/g, '')
+        if ((qTerms.length > 0 && qTerms.every(t => phoneticHay.includes(t))) || (qCompact && phoneticCompact.includes(qCompact))) return true
       }
       return false
     }
-    return (contacts || []).filter(match).slice(0, 8)
+    const score = (c) => {
+      const qLower = q
+      const qC = qCompact
+      const name = (c.name || '').toLowerCase()
+      const nameC = name.replace(/\s+/g, '')
+      const first = (c.first_name || '').trim().toLowerCase()
+      const last = (c.last_name || '').trim().toLowerCase()
+      const combos = [`${last}${first}`, `${first}${last}`, `${last} ${first}`, `${first} ${last}`].map(s => s.replace(/\s+/g, ''))
+      let s = 0
+      if (name === qLower || nameC === qC) s += 100
+      if (combos.some(n => n === qC)) s += 100
+      if (name.startsWith(qLower) || nameC.startsWith(qC)) s += 20
+      if ((c.nickname || '').toLowerCase().includes(qLower)) s += 10
+      if (name.includes(qLower) || nameC.includes(qC)) s += 5
+      return s
+    }
+    return (contacts || []).filter(match).sort((a, b) => score(b) - score(a) || (a.name || '').localeCompare(b.name || '', undefined, { sensitivity: 'base' })).slice(0, 20)
   }, [contacts, search])
 
   const visibleCategories = useMemo(() => {

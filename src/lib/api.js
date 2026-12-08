@@ -142,6 +142,12 @@ export async function exportContactAndroid(id) {
   return r.json()
 }
 
+export async function importCallLog(id) {
+  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/call-log-import`, { method: 'POST' })
+  if (!r.ok) throw new Error(await r.text().catch(() => 'HTTP ' + r.status))
+  return r.json()
+}
+
 export async function fetchContactSource(id) {
   const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/source`)
   if (!r.ok) throw new Error(await r.text().catch(() => 'HTTP ' + r.status))

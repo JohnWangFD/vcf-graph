@@ -29,6 +29,23 @@ function localMonthDay(date) {
   return { month: date.getMonth() + 1, day: date.getDate() }
 }
 
+function isoWeekDate(d = new Date()) {
+  const date = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()))
+  const dayNum = date.getUTCDay() || 7 // Mon=1..Sun=7
+  date.setUTCDate(date.getUTCDate() + 4 - dayNum)
+  const yearStart = new Date(Date.UTC(date.getUTCFullYear(), 0, 1))
+  const weekNo = Math.ceil((((date - yearStart) / 86400000) + 1) / 7)
+  const y = d.getFullYear()
+  const m = pad2(d.getMonth() + 1)
+  const da = pad2(d.getDate())
+  return { ymd: `${y}-${m}-${da}`, iso: `W${pad2(weekNo)}-${dayNum}` }
+}
+
+export function todayTodoTemplate(now = new Date()) {
+  const { ymd, iso } = isoWeekDate(now)
+  return `- [ ] ${ymd} (${iso}) `
+}
+
 export function upcomingEvents(contacts, now = new Date()) {
   const today = localMonthDay(now)
   const tomorrowDate = new Date(now)
