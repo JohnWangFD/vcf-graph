@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 function nodeSize(kind) {
   if (kind === 'category') return 44
@@ -148,6 +148,9 @@ export default function GraphView({
 }) {
   const wrapRef = useRef(null)
   const canvasRef = useRef(null)
+  const [areaZoomMode, setAreaZoomMode] = useState(false)
+  const areaZoomModeRef = useRef(false)
+  useEffect(() => { areaZoomModeRef.current = areaZoomMode }, [areaZoomMode])
   const overlayRef = useRef(null)
   const glRef = useRef(null)
   const progRef = useRef(null)
@@ -556,6 +559,27 @@ export default function GraphView({
         ctx.strokeText(text, sx, ly)
         ctx.fillText(text, sx, ly)
       }
+
+      // Area zoom rectangle (Shift+drag)
+      const dr = dragRef.current
+      if (dr && dr.zoom) {
+        const x0 = Math.min(dr.x0, dr.x1)
+        const x1 = Math.max(dr.x0, dr.x1)
+        const y0 = Math.min(dr.y0, dr.y1)
+        const y1 = Math.max(dr.y0, dr.y1)
+        const rw = x1 - x0
+        const rh = y1 - y0
+        if (rw > 1 && rh > 1) {
+          ctx.save()
+          ctx.fillStyle = 'rgba(77, 163, 255, 0.12)'
+          ctx.strokeStyle = 'rgba(77, 163, 255, 0.9)'
+          ctx.lineWidth = 1.5
+          ctx.setLineDash([6, 4])
+          ctx.fillRect(x0, y0, rw, rh)
+          ctx.strokeRect(x0 + 0.75, y0 + 0.75, Math.max(0, rw - 1.5), Math.max(0, rh - 1.5))
+          ctx.restore()
+        }
+      }
     }
 
     function screenToGraph(x,y){ return { x: (x - canvas.width/2)*cam.ratio + cam.x, y: (y - canvas.height/2)*cam.ratio + cam.y } }
@@ -589,6 +613,7 @@ export default function GraphView({
       const my=(e.clientY-rect.top)*(canvas.height/rect.height)
       const node = pickNode(mx,my)
       if (node) { dragRef.current = { node, mx, my, moved:false }; }
+      else if (e.shiftKey || areaZoomModeRef.current) { dragRef.current = { zoom:true, x0:mx, y0:my, x1:mx, y1:my }; schedule() }
       else { dragRef.current = { pan:true, mx, my, camX:cam.x, camY:cam.y } }
     }
     function isUiOverlayTarget(e) {
@@ -604,6 +629,9 @@ export default function GraphView({
       const my=(e.clientY-rect.top)*(canvas.height/rect.height)
       const dr = dragRef.current
       if (dr) {
+        if (dr.zoom) {
+          dr.x1 = mx; dr.y1 = my; schedule(); return
+        }
         if (dr.pan) {
           cam.x = dr.camX - (mx-dr.mx)*cam.ratio
           cam.y = dr.camY - (my-dr.my)*cam.ratio
@@ -632,6 +660,23 @@ export default function GraphView({
     function onMouseUp(e){
       const dr = dragRef.current
       if (isUiOverlayTarget(e)) { dragRef.current = null; return }
+      if (dr && dr.zoom) {
+        const rect=canvas.getBoundingClientRect()
+        const mx=(e.clientX-rect.left)*(canvas.width/rect.width)
+        const my=(e.clientY-rect.top)*(canvas.height/rect.height)
+        const x0=Math.min(dr.x0,dr.x1 ?? mx), x1=Math.max(dr.x0,dr.x1 ?? mx)
+        const y0=Math.min(dr.y0,dr.y1 ?? my), y1=Math.max(dr.y0,dr.y1 ?? my)
+        const w=Math.max(1,x1-x0), h=Math.max(1,y1-y0)
+        if (w>10 && h>10) {
+          const cx=(x0+x1)/2, cy=(y0+y1)/2
+          const center=screenToGraph(cx,cy)
+          cam.x=center.x; cam.y=center.y
+          cam.ratio = Math.max(0.05, Math.min(20, Math.max(w/canvas.width, h/canvas.height)*cam.ratio))
+        }
+        dragRef.current = null
+        schedule()
+        return
+      }
       if (dr && dr.node && !dr.moved) {
         const node = dr.node
         const attr = g.nodes.get(node)
@@ -694,6 +739,8 @@ export default function GraphView({
           schedule()
         }
       },
+      zoomIn: () => { cam.ratio = Math.max(0.05, cam.ratio * 0.82); schedule() },
+      zoomOut: () => { cam.ratio = Math.min(20, cam.ratio * 1.22); schedule() },
       relayout: () => schedule()
     }
 
@@ -743,6 +790,29 @@ export default function GraphView({
     <div className="graph-box" ref={wrapRef} style={{position:'absolute',inset:0}}>
       <canvas ref={canvasRef} style={{position:'absolute',inset:0,width:'100%',height:'100%'}} />
       <canvas ref={overlayRef} style={{position:'absolute',inset:0,width:'100%',height:'100%',pointerEvents:'none'}} />
+      <div style={{position:'absolute', left:16, bottom:72, display:'flex', flexDirection:'column', gap:8, zIndex:5}}>
+        <button
+          type="button"
+          className="btn sm"
+          style={{width:36,height:36,padding:0,fontSize:16,lineHeight:'36px', ...(areaZoomMode ? { background: 'var(--accent, #4da3ff)', color: '#fff', borderColor: 'var(--accent, #4da3ff)' } : {})}}
+          title={areaZoomMode ? 'Area zoom (on) - drag to select area' : 'Area zoom - drag to select area'}
+          onClick={(e) => { e.stopPropagation(); setAreaZoomMode(v => !v) }}
+        >▢</button>
+        <button
+          type="button"
+          className="btn sm"
+          style={{width:36,height:36,padding:0,fontSize:20,lineHeight:'36px'}}
+          title="Zoom in"
+          onClick={(e) => { e.stopPropagation(); actionsRef?.current?.zoomIn?.() }}
+        >+</button>
+        <button
+          type="button"
+          className="btn sm"
+          style={{width:36,height:36,padding:0,fontSize:20,lineHeight:'36px'}}
+          title="Zoom out"
+          onClick={(e) => { e.stopPropagation(); actionsRef?.current?.zoomOut?.() }}
+        >−</button>
+      </div>
     </div>
   )
 }
