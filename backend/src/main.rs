@@ -1179,6 +1179,7 @@ fn person_attachments_dir(base_dir: &Path, uid: &str) -> PathBuf {
 }
 
 fn is_safe_attachment_owner_id(id: &str) -> bool {
+    let id = id.strip_prefix('_').unwrap_or(id);
     let bytes = id.as_bytes();
     if bytes.len() != 36 { return false; }
     for (i, b) in bytes.iter().enumerate() {

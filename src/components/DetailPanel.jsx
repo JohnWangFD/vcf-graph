@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import QRCode from 'react-qr-code'
-import { fetchAttachments, fetchContact, fetchFolders, fetchLog, hideContactVcf, moveContact, openAttachmentFolder, saveLog, attachmentUrl, smartCall, endCall, sendSms, pullScreenRecording, exportContactAndroid, unhideContactVcf } from '../lib/api.js'
+import { fetchAttachments, fetchContact, fetchFolders, fetchLog, hideContactVcf, moveContact, openAttachmentFolder, saveLog, attachmentUrl, smartCall, endCall, sendSms, pullScreenRecording, exportContactAndroid, unhideContactVcf, fetchContactSource, saveContactSource } from '../lib/api.js'
 import { appendToLog, splitTodoNote } from '../lib/todoNote.js'
 import { fileToSquareJpeg } from '../lib/image.js'
 import { contactToVcardQr } from '../lib/vcard.js'
@@ -115,8 +115,13 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
   const [pullBusy, setPullBusy] = useState('')
   const [exportBusy, setExportBusy] = useState(false)
   const [exportMsg, setExportMsg] = useState(null)
+  const [sourceOpen, setSourceOpen] = useState(false)
+  const [sourceDraft, setSourceDraft] = useState('')
+  const [sourcePath, setSourcePath] = useState('')
+  const [sourceBusy, setSourceBusy] = useState(false)
+  const [sourceError, setSourceError] = useState('')
+  const [sourceMsg, setSourceMsg] = useState(null)
   const [activeCallKey, setActiveCallKey] = useState('')
-  const [callLogNote, setCallLogNote] = useState('regular status update')
   const [smsOpen, setSmsOpen] = useState({})
   const [smsDrafts, setSmsDrafts] = useState({})
   const [smsBusy, setSmsBusy] = useState('')
@@ -214,7 +219,12 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
     setEndBusy('')
     setExportBusy(false)
     setExportMsg(null)
-    setCallLogNote('regular status update')
+    setSourceOpen(false)
+    setSourceDraft('')
+    setSourcePath('')
+    setSourceBusy(false)
+    setSourceError('')
+    setSourceMsg(null)
     pendingCallLogRef.current = null
     setSmsOpen({})
     setSmsDrafts({})
@@ -479,7 +489,7 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
         return
       }
       const uid = draft?.uid
-      if (uid) pendingCallLogRef.current = { uid, note: callLogNote }
+      if (uid) pendingCallLogRef.current = { uid, note: 'regular status update' }
       let text = res.action === 'answer' ? 'Answered incoming' : res.action === 'offhook' ? 'Call in progress' : 'Dialing'
       if (res.incomingNumber) text += ` · ${res.incomingNumber}`
       setCallMsg({ key, ok: true, text })
@@ -569,6 +579,52 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
       setExportBusy(false)
     }
   }
+
+  const openSourceEditor = async () => {
+    const contactId = draft?.uid || draft?.id
+    if (!contactId) return
+    setSourceError('')
+    setSourceMsg(null)
+    try {
+      const res = await fetchContactSource(contactId)
+      setSourceDraft(res.source || '')
+      setSourcePath(res.file_path || '')
+      setSourceOpen(true)
+    } catch (e) {
+      setSourceError(e.message || 'Failed to load VCF source')
+    }
+  }
+
+  const saveSourceEditor = async () => {
+    const contactId = draft?.uid || draft?.id
+    if (!contactId || sourceBusy) return
+    setSourceBusy(true)
+    setSourceError('')
+    try {
+      const updated = await saveContactSource(contactId, sourceDraft)
+      setDraft(prev => ({ ...(prev || {}), ...updated, categories: [...(updated.categories || [])], private_fields: normalizePrivateFields(updated.private_fields ?? prev?.private_fields), file_path: updated.file_path || prev?.file_path || '' }))
+      if (onContactUpdated) onContactUpdated(updated, contactId)
+      setSourceOpen(false)
+      setSourceMsg({ ok: true, text: 'VCF source saved.' })
+    } catch (e) {
+      setSourceError(e.message || 'Failed to save VCF source')
+    } finally {
+      setSourceBusy(false)
+    }
+  }
+
+  useEffect(() => {
+    if (!sourceOpen) return
+    const onKey = (e) => {
+      if (e.key === 'Escape' && !sourceBusy) { setSourceOpen(false); setSourceError(''); return }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault()
+        if (!sourceBusy) saveSourceEditor()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [sourceOpen, sourceBusy, sourceDraft, draft])
 
   const handleSendSms = async (key, phone) => {
     const msg = (smsDrafts[key] || '').trim()
@@ -739,15 +795,25 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
         {attachmentsBlock}
         <div className="kv">
           <h4>Contacts</h4>
-          {cat.members.map(m => (
-            <button className="member-btn" key={m.id || m.uid} onClick={() => onFocusPerson(m)}>
-              <Avatar contact={m} size={26} />
-              <span>
-                {m.name}
-                <div className="sub">{m.title || (m.emails && m.emails[0]?.value) || ''}</div>
-              </span>
-            </button>
-          ))}
+          {(cat.members || []).map(member => {
+            const rawId = typeof member === 'string' ? member : (member?.uid || member?.id || '')
+            const byId = graph?.contactById
+            const fromMap = rawId && byId
+              ? (typeof byId.get === 'function' ? byId.get(rawId) : byId[rawId])
+              : null
+            const obj = typeof member === 'object' && member ? member : null
+            const base = fromMap || obj || { uid: rawId, id: rawId, name: rawId || '?' }
+            const m = { ...base, photo: base.photo || base.photo_url || obj?.photo || obj?.photo_url || fromMap?.photo || fromMap?.photo_url || '' }
+            return (
+              <button className="member-btn" key={rawId || m.uid || m.id} onClick={() => onFocusPerson(m)}>
+                <Avatar contact={m} size={26} />
+                <span>
+                  {m.name || m.fn || rawId}
+                  <div className="sub">{m.title || (m.emails && m.emails[0]?.value) || m.org || ''}</div>
+                </span>
+              </button>
+            )
+          })}
         </div>
       </aside>
     )
@@ -793,7 +859,13 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
 
       <div className="person-head">
         <div className="avatar-stack">
-          <Avatar contact={draft} size={48} />
+          {!editing ? (
+            <button type="button" onClick={() => setEditing(true)} title="Click to edit" style={{ padding: 0, border: 'none', background: 'none', cursor: 'pointer', lineHeight: 0 }}>
+              <Avatar contact={draft} size={48} />
+            </button>
+          ) : (
+            <Avatar contact={draft} size={48} />
+          )}
           {editing && (
             <>
               <div className="avatar-actions">
@@ -867,8 +939,6 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
             {!uidBusy && <span className="uid-icon">＋</span>}
           </button>
         )}
-        {!editing && (uidCopied || uidShortCopied) && <span className="uid-note">Copied</span>}
-        {!editing && uidError && <span className="uid-note error">{uidError}</span>}
         {draft.file_path && !editing && (
           <button
             className={'uid-box vcard-box' + (vcardCopied ? ' copied' : '')}
@@ -878,6 +948,16 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
             <span className="vcard-path">vcf</span>
             <span className="uid-icon">{vcardCopied ? '✓' : '⧉'}</span>
           </button>
+        )}
+        {!editing && (draft?.uid || draft?.id) && (
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <button className="btn sm" onClick={openSourceEditor} title="Edit raw VCF source">
+              Edit
+            </button>
+            <button className="btn sm" onClick={handleExportAndroid} disabled={exportBusy || !(draft?.uid || draft?.id)} title="Convert to vCard 3.0, push to /sdcard/Download/, and open Contacts import">
+              {exportBusy ? 'Exporting…' : 'Push'}
+            </button>
+          </div>
         )}
         {draft.file_path && editing && (
           <button
@@ -910,18 +990,48 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
             <button className="btn sm primary" onClick={handleSave} disabled={saving}>{saving ? 'Saving…' : 'Save'}</button>
           </>
         )}
-        {!editing && (
-          <>
-            <button className="btn sm primary" onClick={() => setEditing(true)}>Edit</button>
-            <button className="btn sm" onClick={handleExportAndroid} disabled={exportBusy || !(draft?.uid || draft?.id)} title="Convert to vCard 3.0, push to /sdcard/Download/, and open Contacts import">
-              {exportBusy ? 'Exporting…' : 'Push'}
-            </button>
-          </>
-        )}
+
       </div>
+      {!editing && (uidCopied || uidShortCopied) && <div className="uid-note" style={{ margin: '-4px 0 10px 12px' }}>Copied</div>}
+      {!editing && uidError && <div className="uid-note error" style={{ margin: '-4px 0 10px 12px' }}>{uidError}</div>}
       {exportMsg && (
         <div className={`hint ${exportMsg.ok ? '' : 'error'}`} style={{ margin: '0 12px 10px', whiteSpace: 'pre-wrap' }}>
           {exportMsg.text}
+        </div>
+      )}
+      {sourceMsg && (
+        <div className={`hint ${sourceMsg.ok ? '' : 'error'}`} style={{ margin: '0 12px 10px', whiteSpace: 'pre-wrap' }}>
+          {sourceMsg.text}
+        </div>
+      )}
+      {!sourceOpen && sourceError && (
+        <div className="photo-error" style={{ margin: '0 12px 10px' }}>{sourceError}</div>
+      )}
+      {sourceOpen && (
+        <div className="log-modal-overlay" onClick={() => { if (!sourceBusy) { setSourceOpen(false); setSourceError('') } }}>
+          <div className="log-modal" onClick={e => e.stopPropagation()}>
+            <div className="log-modal-header">
+              <div>
+                <h4 style={{ margin: 0 }}>Edit VCF source</h4>
+                <div className="hint" style={{ marginTop: 4, wordBreak: 'break-all' }}>{sourcePath || (draft?.file_path || '')}</div>
+              </div>
+              <button className="btn sm" onClick={() => { if (!sourceBusy) { setSourceOpen(false); setSourceError('') } }}>Close</button>
+            </div>
+            <div className="log-modal-body">
+              <textarea
+                className="edit-input log-modal-textarea"
+                value={sourceDraft}
+                onChange={e => setSourceDraft(e.target.value)}
+                placeholder="VCF source…"
+                spellCheck={false}
+              />
+            </div>
+            {sourceError && <div className="photo-error" style={{ margin: '0 16px 12px' }}>{sourceError}</div>}
+            <div className="log-modal-actions">
+              <button className="btn sm primary" onClick={saveSourceEditor} disabled={sourceBusy}>{sourceBusy ? 'Saving…' : 'Save VCF'}</button>
+              <button className="btn sm" onClick={() => { if (!sourceBusy) { setSourceOpen(false); setSourceError('') } }} disabled={sourceBusy}>Cancel</button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -1095,15 +1205,17 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
           {draft.nickname && <div className="kv"><div className="line"><span className="tagtype">Nickname</span><span>{draft.nickname}</span></div></div>}
           {draft.phones?.length > 0 && (
             <div className="kv">
-              <h4>Phone</h4>
-              <div className="line" style={{ marginBottom: 8 }}>
-                <input
-                  className="edit-input"
-                  style={{ flex: 1, minWidth: 0 }}
-                  value={callLogNote}
-                  onChange={e => setCallLogNote(e.target.value)}
-                  placeholder="regular status update"
-                />
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+                <h4 style={{ margin: 0 }}>Phone</h4>
+                <button
+                  type="button"
+                  className="btn sm call-btn"
+                  onClick={() => handlePullScreenRecording('phone')}
+                  disabled={pullBusy === 'phone' || !(draft?.uid)}
+                  title="Pull latest screen recording from Android"
+                  aria-label="Pull latest screen recording"
+                >{pullBusy === 'phone' ? '…' : '📥'}</button>
+                {callMsg?.key === 'phone' && <span className={`call-msg ${callMsg.ok ? 'ok' : 'err'}`}>{callMsg.text}</span>}
               </div>
               {draft.phones.map((p, i) => {
                 const k = String(i)
@@ -1131,14 +1243,6 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
                             title="End call via adb"
                             aria-label="End call"
                           >{endBusy === k ? '…' : '⏹'}</button>
-                          <button
-                            type="button"
-                            className="btn sm call-btn"
-                            onClick={() => handlePullScreenRecording(k)}
-                            disabled={pullBusy === k || !(draft?.uid)}
-                            title="Pull latest screen recording from Android"
-                            aria-label="Pull latest screen recording"
-                          >{pullBusy === k ? '…' : '📥'}</button>
                           <button
                             type="button"
                             className="btn sm call-btn"

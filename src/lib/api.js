@@ -142,6 +142,22 @@ export async function exportContactAndroid(id) {
   return r.json()
 }
 
+export async function fetchContactSource(id) {
+  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/source`)
+  if (!r.ok) throw new Error(await r.text().catch(() => 'HTTP ' + r.status))
+  return r.json()
+}
+
+export async function saveContactSource(id, source) {
+  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/source`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ source })
+  })
+  if (!r.ok) throw new Error(await r.text().catch(() => 'HTTP ' + r.status))
+  return r.json()
+}
+
 export function attachmentUrl(id, name) {
   return `${BASE}/api/contacts/${encodeURIComponent(id)}/attachments/${encodeURIComponent(name)}`
 }

@@ -57,6 +57,6 @@ export function md5(s) {
 }
 
 export function categoryUuid(fullPath) {
-  const hex = md5(String(fullPath))
-  return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20,32)}`
+  const hex = md5(String(fullPath).trim().toLowerCase())
+  return `_${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20,32)}`
 }
