@@ -8,7 +8,7 @@ import Sidebar from './components/Sidebar.jsx'
 import DetailPanel from './components/DetailPanel.jsx'
 
 const EMPTY_FILTERS = { hiddenCategories: [], collapseCategories: false, requireAllCategoriesVisible: false, onlyOwnedCompanies: false }
-const HOVER_GAP = 25 // clearance between the hovered node's edge and the hover card
+const HOVER_GAP = 12 // clearance between the hovered node's edge and the hover card
 
 export default function App () {
   const [contacts, setContacts] = useState([])

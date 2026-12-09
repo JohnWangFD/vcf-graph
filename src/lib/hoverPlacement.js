@@ -10,7 +10,7 @@ export function placeHoverCard ({
   height,
   paneWidth,
   paneHeight,
-  gap = 25,
+  gap = 12,
   pad = 8
 }) {
   const eastSpace = paneWidth - pad - (x + radius)
