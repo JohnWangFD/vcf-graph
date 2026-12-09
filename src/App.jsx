@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { buildGraph } from './lib/graph.js'
 import { applyToggle } from './lib/categoryToggle.js'
+import { placeHoverCard } from './lib/hoverPlacement.js'
 import { fetchContacts, reloadContacts, saveContact, createUid, createContact, savePhoto, fetchLayout, recomputeLayout, fetchFolders, setRoot } from './lib/api.js'
 import GraphView from './components/GraphView.jsx'
 import Sidebar from './components/Sidebar.jsx'
 import DetailPanel from './components/DetailPanel.jsx'
 
 const EMPTY_FILTERS = { hiddenCategories: [], collapseCategories: false, requireAllCategoriesVisible: false, onlyOwnedCompanies: false }
-const HOVER_GAP = 50 // keeps the mouse cursor clear of the hover-card photo
+const HOVER_GAP = 25 // clearance between the hovered node's edge and the hover card
 
 export default function App () {
   const [contacts, setContacts] = useState([])
@@ -27,8 +28,8 @@ export default function App () {
   const [hoverXY, setHoverXY] = useState(null) // clamped position for the hover card
   const hoverCardRef = useRef(null)
 
-  // Keep the hover card inside the graph panel: flip left/up when it would
-  // overflow, then clamp. Runs before paint so the card never visibly jumps.
+  // Place the hover card on the roomiest side of the hovered node, inside the
+  // graph panel. Runs before paint so the card never visibly jumps.
   useLayoutEffect(() => {
     const el = hoverCardRef.current
     if (!hover || !el) {
@@ -37,17 +38,19 @@ export default function App () {
     }
     const parent = el.offsetParent || el.parentElement
     const pad = 8
-    const off = HOVER_GAP
     const cw = parent?.clientWidth || window.innerWidth
     const ch = parent?.clientHeight || window.innerHeight
-    const w = el.offsetWidth
-    const h = el.offsetHeight
-    let x = hover.pos.x + off
-    let y = hover.pos.y + off
-    if (x + w + pad > cw) x = hover.pos.x - off - w
-    if (y + h + pad > ch) y = hover.pos.y - off - h
-    x = Math.max(pad, Math.min(x, cw - w - pad))
-    y = Math.max(pad, Math.min(y, ch - h - pad))
+    const { x, y } = placeHoverCard({
+      x: hover.pos.x,
+      y: hover.pos.y,
+      radius: hover.pos.radius ?? hover.data?.radius ?? 0,
+      width: el.offsetWidth,
+      height: el.offsetHeight,
+      paneWidth: cw,
+      paneHeight: ch,
+      gap: HOVER_GAP,
+      pad
+    })
     setHoverXY(prev => (prev && prev.x === x && prev.y === y ? prev : { x, y }))
   }, [hover])
 
@@ -361,8 +364,8 @@ export default function App () {
             className="hover-card"
             ref={hoverCardRef}
             style={{
-              left: (hoverXY ? hoverXY.x : hover.pos.x + HOVER_GAP),
-              top: (hoverXY ? hoverXY.y : hover.pos.y + HOVER_GAP)
+              left: (hoverXY ? hoverXY.x : hover.pos.x + (hover.pos.radius || 0) + HOVER_GAP),
+              top: (hoverXY ? hoverXY.y : hover.pos.y + (hover.pos.radius || 0) + HOVER_GAP)
             }}
           >
             {hover.data.kind === 'person' && hover.data.contact && (

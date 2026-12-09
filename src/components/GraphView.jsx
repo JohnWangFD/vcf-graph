@@ -652,7 +652,7 @@ export default function GraphView({
         state.hovered = node; computeState(); schedule()
         if (node) {
           const attr = g.nodes.get(node)
-          const vp = { x: ((attr.x-cam.x)/cam.ratio)+rect.width/2, y: ((attr.y-cam.y)/cam.ratio)+rect.height/2 }
+          const vp = { x: ((attr.x-cam.x)/cam.ratio)+rect.width/2, y: ((attr.y-cam.y)/cam.ratio)+rect.height/2, radius: (attr.size || 20) * 1.3 * 1.2 / cam.ratio }
           onHoverRef.current?.({ id:node, kind:attr.kind, label:attr.label, name:attr.name, members:attr.members, contact:attr.contact||{name:attr.name||attr.label,nickname:attr.nickname,org:attr.org,title:attr.title,categories:attr.categories||[],emails:[],phones:[]}, contactId:attr.contactId, photo:attr.photo, org:attr.org, title:attr.title, nickname:attr.nickname, categories:attr.categories||[] }, vp)
         } else onHoverRef.current?.(null,null)
       }
