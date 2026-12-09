@@ -19,11 +19,18 @@ positions.json
 # Generated packaging output and local agent state
 appimage/
 .superpowers/
-src-tauri/icons/*.jpg
 
-# Editor directories and files
-.vscode/*
-!.vscode/extensions.json
+# Local-only legacy / editor files (not part of the minimal repo)
+.vscode/
+src-tauri/
+vite.config.ts
+tsconfig.json
+tsconfig.node.json
+src/App.tsx
+src/main.tsx
+src/vite-env.d.ts
+src/App.css
+src/assets/
 .idea
 .DS_Store
 *.suo

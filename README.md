@@ -24,7 +24,8 @@ src/            React frontend (Vite)
   components/   GraphView (WebGL), Sidebar, DetailPanel, CategoryPicker
   lib/          graph model, API client, image/date/todo helpers
 backend/        Rust backend (hyper), reads and writes the vCard folder
-src-tauri/      optional Tauri desktop wrapper
+public/         static assets (favicon)
+docs/           screenshot and design notes
 ```
 
 ## Build and run
