@@ -27,21 +27,48 @@ backend/        Rust backend (hyper), reads and writes the vCard folder
 src-tauri/      optional Tauri desktop wrapper
 ```
 
-## Running
+## Build and run
 
-Backend (port 8090):
+The frontend is embedded into the Rust binary at compile time, so **build the
+frontend before the backend**. `dist/` is generated and gitignored; a fresh
+checkout does not contain it, which is why running `cargo build` first fails with
+`RustEmbed folder '../dist' does not exist`.
+
+From the repository root:
 
 ```bash
-cd /home/dc/AI/vcf-graph
-cargo build --manifest-path backend/Cargo.toml
-./backend/target/debug/vcfgraph --dir /path/to/vcards
+npm install          # first time only
+npm run build:bin    # builds dist/, then the release binary
+./backend/target/release/vcfgraph --dir /path/to/vcards --open
 ```
 
-Frontend (port 5173, proxies `/api` to the backend):
+To build the two parts manually:
 
 ```bash
-cd /home/dc/AI/vcf-graph
-npm install     # first time only
+npm install          # first time only
+npm run build        # creates dist/
+cargo build --release --manifest-path backend/Cargo.toml
+```
+
+The resulting binary serves the embedded frontend on port 8090. Alternatively,
+point the backend at a built frontend without embedding it:
+
+```bash
+vcfgraph --dir /path/to/vcards --dist ./dist --open
+```
+
+### Development (separate frontend and backend)
+
+Frontend (port 5173, proxies `/api` to the backend). Build `dist/` first as above,
+then start the backend:
+
+```bash
+./backend/target/release/vcfgraph --dir /path/to/vcards
+```
+
+In another terminal:
+
+```bash
 npm run dev
 ```
 
@@ -50,8 +77,8 @@ Then open <http://localhost:5173>.
 Detached, with logs:
 
 ```bash
-nohup ./backend/target/debug/vcfgraph --dir /path/to/vcards >> /tmp/opencode/vcfgraph.log 2>&1 &
-nohup npx vite --port 5173 --strictPort >> /tmp/opencode/vite.log 2>&1 &
+nohup ./backend/target/release/vcfgraph --dir /path/to/vcards >> /tmp/vcfgraph.log 2>&1 &
+nohup npx vite --port 5173 --strictPort >> /tmp/vite.log 2>&1 &
 ```
 
 Stop with `pkill -x vcfgraph` and `pkill -f "node .*vite"`.
@@ -89,5 +116,6 @@ ssh -L 8090:127.0.0.1:8090 user@SERVER_IP
 ## Tests
 
 ```bash
+npm run build        # dist/ must exist for rust-embed
 cargo test --manifest-path backend/Cargo.toml
 ```
