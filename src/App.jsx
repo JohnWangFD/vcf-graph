@@ -108,16 +108,24 @@ export default function App () {
     if (!ok) setSelected(null)
   }, [graph]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const toggleCategory = id => {
-    const target = graph.categoryById.get(id)
-    const targetPath = target?.fullPath || target?.fullName || target?.name || ''
-    const group = graph.categories
-      .filter(c => {
+  const expandCategoryIds = ids => {
+    const out = new Set()
+    for (const id of ids || []) {
+      const target = graph.categoryById.get(id)
+      const targetPath = target?.fullPath || target?.fullName || target?.name || ''
+      let matched = false
+      for (const c of graph.categories || []) {
         const p = c.fullPath || c.fullName || c.name || ''
-        return p === targetPath || (targetPath && p.startsWith(targetPath + '.'))
-      })
-      .map(c => c.id)
-    const ids = group.length ? group : [id]
+        const isMatch = p === targetPath || (targetPath && p.startsWith(targetPath + '.'))
+        if (isMatch) { out.add(c.id); matched = true }
+      }
+      if (!matched) out.add(id)
+    }
+    return out
+  }
+
+  const toggleCategory = id => {
+    const ids = [...expandCategoryIds([id])]
     setFilters(f => {
       const hidden = new Set(f.hiddenCategories || [])
       const shouldEnable = hidden.has(id)
@@ -126,6 +134,8 @@ export default function App () {
       return { ...f, hiddenCategories: [...hidden] }
     })
   }
+
+
 
   const disableAllCategories = () =>
     setFilters(f => ({ ...f, hiddenCategories: graph.categories.map(c => c.id) }))

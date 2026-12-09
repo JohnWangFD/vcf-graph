@@ -17,6 +17,7 @@ export default function Sidebar ({
   const [newFirstName, setNewFirstName] = useState('')
   const [newCats, setNewCats] = useState([])
   const [creating, setCreating] = useState(false)
+  const [categoryFilter, setCategoryFilter] = useState('')
 
   const upcoming = useMemo(() => upcomingEvents(contacts || []), [contacts])
   const upcomingTodos = useMemo(() => extractUpcomingTodos(contacts || []), [contacts])
@@ -88,6 +89,17 @@ export default function Sidebar ({
     const list = (categories || []).filter(c => !filters?.onlyOwnedCompanies || (c.members || []).some(mid => ownedIds.has(mid)))
     return [...list].sort((a, b) => (a.fullPath || a.fullName || a.name || '').localeCompare(b.fullPath || b.fullName || b.name || '', undefined, { sensitivity: 'base' }))
   }, [categories, contacts, filters?.onlyOwnedCompanies])
+
+  const matchedCategories = useMemo(() => {
+    const q = categoryFilter.trim().toLowerCase()
+    const qCompact = q.replace(/\s+/g, '')
+    if (!q) return visibleCategories
+    return visibleCategories.filter(c => {
+      const hay = `${c.fullPath || ''} ${c.fullName || ''} ${c.name || ''}`.toLowerCase()
+      const hayCompact = hay.replace(/\s+/g, '')
+      return hay.includes(q) || (qCompact && hayCompact.includes(qCompact))
+    })
+  }, [visibleCategories, categoryFilter])
 
   const resetNew = () => {
     setNewOpen(false)
@@ -311,8 +323,16 @@ export default function Sidebar ({
             <button className="btn sm" onClick={onEnableAllCategories} disabled={!filters.hiddenCategories.length}>Enable all</button>
           </div>
         </div>
+        <input
+          className="search"
+          type="text"
+          placeholder="Filter categories…"
+          value={categoryFilter}
+          onChange={e => setCategoryFilter(e.target.value)}
+          style={{ marginBottom: 8 }}
+        />
         <div className="chip-row">
-          {visibleCategories.map(c => (
+          {matchedCategories.map(c => (
             <button
               key={c.id}
               className={'chip' + (filters.hiddenCategories.includes(c.id) ? ' off' : '')}

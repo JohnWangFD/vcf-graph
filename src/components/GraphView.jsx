@@ -801,6 +801,13 @@ export default function GraphView({
         <button
           type="button"
           className="btn sm"
+          style={{width:36,height:36,padding:0,fontSize:18,lineHeight:'36px'}}
+          title="Fit view"
+          onClick={(e) => { e.stopPropagation(); actionsRef?.current?.fit?.() }}
+        >⊡</button>
+        <button
+          type="button"
+          className="btn sm"
           style={{width:36,height:36,padding:0,fontSize:20,lineHeight:'36px'}}
           title="Zoom in"
           onClick={(e) => { e.stopPropagation(); actionsRef?.current?.zoomIn?.() }}
