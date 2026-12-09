@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { buildGraph } from './lib/graph.js'
+import { applyToggle } from './lib/categoryToggle.js'
 import { fetchContacts, reloadContacts, saveContact, createUid, createContact, savePhoto, fetchLayout, recomputeLayout, fetchFolders, setRoot } from './lib/api.js'
 import GraphView from './components/GraphView.jsx'
 import Sidebar from './components/Sidebar.jsx'
@@ -108,31 +109,11 @@ export default function App () {
     if (!ok) setSelected(null)
   }, [graph]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const expandCategoryIds = ids => {
-    const out = new Set()
-    for (const id of ids || []) {
-      const target = graph.categoryById.get(id)
-      const targetPath = target?.fullPath || target?.fullName || target?.name || ''
-      let matched = false
-      for (const c of graph.categories || []) {
-        const p = c.fullPath || c.fullName || c.name || ''
-        const isMatch = p === targetPath || (targetPath && p.startsWith(targetPath + '.'))
-        if (isMatch) { out.add(c.id); matched = true }
-      }
-      if (!matched) out.add(id)
-    }
-    return out
-  }
-
   const toggleCategory = id => {
-    const ids = [...expandCategoryIds([id])]
-    setFilters(f => {
-      const hidden = new Set(f.hiddenCategories || [])
-      const shouldEnable = hidden.has(id)
-      if (shouldEnable) ids.forEach(x => hidden.delete(x))
-      else ids.forEach(x => hidden.add(x))
-      return { ...f, hiddenCategories: [...hidden] }
-    })
+    setFilters(f => ({
+      ...f,
+      hiddenCategories: applyToggle(id, graph.categories, graph.categoryById, f.hiddenCategories || [])
+    }))
   }
 
 
