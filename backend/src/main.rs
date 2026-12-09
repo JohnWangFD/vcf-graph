@@ -6,7 +6,7 @@ use hyper::service::{make_service_fn, service_fn};
 use hyper::{Body, Method, Request, Response, Server, StatusCode};
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -1410,6 +1410,60 @@ fn category_chain(parts: &[&str]) -> Vec<String> {
     out.push(format!("cat:{}", parts[0]));
     if parts.len() >= 2 { out.push(format!("sub:{}.{}", parts[0], parts[1])); }
     if parts.len() >= 3 { out.push(format!("sub2:{}.{}.{}", parts[0], parts[1], parts[2])); }
+    out
+}
+
+// True when this category id or any of its ancestors is hidden.
+fn is_category_hidden(id: &str, hidden: &HashSet<String>, parent_of: &HashMap<String, String>) -> bool {
+    let mut cur = id.to_string();
+    loop {
+        if hidden.contains(&cur) { return true; }
+        match parent_of.get(&cur) {
+            Some(parent) => cur = parent.clone(),
+            None => return false,
+        }
+    }
+}
+
+// Mirrors GraphView's node visibility: hidden categories and contacts that
+// become invisible because of them are dropped, and hidden tags are stripped
+// from each kept contact before the layout is computed.
+fn filter_layout_db(db: &HashMap<String, Contact>, hidden: &[String], require_all: bool) -> HashMap<String, Contact> {
+    let hidden_set: HashSet<String> = hidden.iter().cloned().collect();
+    let mut parent_of: HashMap<String, String> = HashMap::new();
+    for c in db.values() {
+        for cat in &c.categories {
+            let chain = category_chain(&category_parts(cat));
+            for pair in chain.windows(2) {
+                parent_of.entry(pair[1].clone()).or_insert_with(|| pair[0].clone());
+            }
+        }
+    }
+
+    let mut out = HashMap::new();
+    for (key, c) in db {
+        let mut tags: Vec<String> = Vec::new();
+        let mut kept_categories: Vec<String> = Vec::new();
+        let mut any_hidden = false;
+        let mut all_hidden = true;
+        for cat in &c.categories {
+            let chain = category_chain(&category_parts(cat));
+            if chain.is_empty() { continue; }
+            let cat_hidden = chain.iter().any(|id| is_category_hidden(id, &hidden_set, &parent_of));
+            if let Some(leaf) = chain.last() {
+                tags.push(leaf.clone());
+                if cat_hidden { any_hidden = true; } else { all_hidden = false; }
+            }
+            if !cat_hidden { kept_categories.push(cat.clone()); }
+        }
+        if !tags.is_empty() {
+            if require_all && any_hidden { continue; }
+            if !require_all && all_hidden { continue; }
+        }
+        let mut kept = c.clone();
+        kept.categories = kept_categories;
+        out.insert(key.clone(), kept);
+    }
     out
 }
 
@@ -3076,6 +3130,34 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
             StatusCode::OK,
             &serde_json::json!({ "root": candidate.to_string_lossy(), "contacts": count }),
         ));
+    }
+
+    // POST /api/layout?recompute=1 — one-off layout from currently enabled
+    // categories only. Never reads or writes the default positions cache.
+    if method == Method::POST && path == "/api/layout" {
+        if !query.as_deref().unwrap_or("").contains("recompute=1") {
+            return Ok(text_response(StatusCode::BAD_REQUEST, "recompute=1 required"));
+        }
+        let body_bytes = hyper::body::to_bytes(req.into_body()).await.unwrap_or_default();
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct LayoutRequest {
+            #[serde(default)]
+            hidden_categories: Vec<String>,
+            #[serde(default)]
+            require_all_categories_visible: bool,
+        }
+        let payload: LayoutRequest = match serde_json::from_str(&body_str) {
+            Ok(v) => v,
+            Err(_) => return Ok(text_response(StatusCode::BAD_REQUEST, "bad json")),
+        };
+        let filtered = {
+            let st = state.lock().unwrap();
+            filter_layout_db(&st.db, &payload.hidden_categories, payload.require_all_categories_visible)
+        };
+        let positions = compute_layout(&filtered);
+        return Ok(json_response(StatusCode::OK, &positions));
     }
 
     // GET /api/layout (optional ?recompute=1 to force recompute)
@@ -4765,4 +4847,95 @@ mod call_recording_tests {
         assert_eq!(pick.as_deref(), Some("alsa_input.pci.analog-stereo"));
     }
 
+}
+
+#[cfg(test)]
+mod filtered_layout_tests {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    fn test_contact(uid: &str, categories: &[&str]) -> Contact {
+        Contact {
+            id: uid.to_string(),
+            uid: uid.to_string(),
+            has_uid: true,
+            file_path: String::new(),
+            n: String::new(),
+            name: uid.to_string(),
+            first_name: String::new(),
+            last_name: String::new(),
+            org: String::new(),
+            dept: String::new(),
+            title: String::new(),
+            role: String::new(),
+            nickname: String::new(),
+            note: String::new(),
+            url: String::new(),
+            bday: String::new(),
+            anniversary: String::new(),
+            photo: String::new(),
+            phones: vec![],
+            emails: vec![],
+            addresses: vec![],
+            categories: categories.iter().map(|s| s.to_string()).collect(),
+            related: vec![],
+            private_fields: vec![],
+            extras: vec![],
+            photo_b64: None,
+            photo_type: None,
+            hidden: false,
+        }
+    }
+
+    fn db_from(contacts: Vec<Contact>) -> HashMap<String, Contact> {
+        contacts.into_iter().map(|c| (c.uid.clone(), c)).collect()
+    }
+
+    fn hidden_set(values: &[&str]) -> HashSet<String> {
+        values.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parent_hidden_hides_descendant() {
+        let mut parent_of = HashMap::new();
+        parent_of.insert("sub:family.immediate".to_string(), "cat:family".to_string());
+        assert!(is_category_hidden(
+            "sub:family.immediate",
+            &hidden_set(&["cat:family"]),
+            &parent_of
+        ));
+    }
+
+    #[test]
+    fn person_with_one_visible_tag_keeps_only_visible_category() {
+        let db = db_from(vec![test_contact("a", &["family.immediate", "work"])]);
+        let out = filter_layout_db(&db, &["sub:family.immediate".to_string()], false);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out["a"].categories, vec!["work".to_string()]);
+    }
+
+    #[test]
+    fn person_with_all_tags_hidden_is_excluded() {
+        let db = db_from(vec![test_contact(
+            "a",
+            &["family.immediate", "family.extended"]
+        )]);
+        let out = filter_layout_db(&db, &["cat:family".to_string()], false);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn require_all_excludes_person_with_any_hidden_tag() {
+        let db = db_from(vec![test_contact("a", &["family.immediate", "work"])]);
+        let out = filter_layout_db(&db, &["sub:family.immediate".to_string()], true);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn uncategorized_contact_always_kept() {
+        let db = db_from(vec![test_contact("a", &[])]);
+        let out = filter_layout_db(&db, &["cat:family".to_string()], false);
+        assert_eq!(out.len(), 1);
+        assert!(out["a"].categories.is_empty());
+    }
 }
