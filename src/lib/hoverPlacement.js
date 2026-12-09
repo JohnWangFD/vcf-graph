@@ -55,10 +55,6 @@ export function placeHoverCard ({
 
   const fitting = candidates.filter(c => c.fits)
   const pool = fitting.length ? fitting : candidates
-  let best = pool[0]
-  for (const c of pool) {
-    if (c.space > best.space) best = c
-  }
 
   const clamp = (value, size, paneSize) => {
     const max = paneSize - pad - size
@@ -66,8 +62,32 @@ export function placeHoverCard ({
     return Math.max(pad, Math.min(value, max))
   }
 
-  return {
-    x: clamp(best.x, width, paneWidth),
-    y: clamp(best.y, height, paneHeight)
+  // Rank by free space (stable: east, south, west, north on ties), then take
+  // the first candidate whose clamped rectangle clears the hovered node.
+  // Clamping a side that does not fully fit can pull it back over the node,
+  // so a lower-ranked side that stays clear wins over a covering one.
+  const ranked = pool
+    .map((c, i) => ({ c, i }))
+    .sort((a, b) => (b.c.space - a.c.space) || (a.i - b.i))
+    .map(({ c }) => c)
+
+  const box = {
+    x1: x - radius - gap,
+    x2: x + radius + gap,
+    y1: y - radius - gap,
+    y2: y + radius + gap
   }
+  const clampedRect = c => ({
+    x: clamp(c.x, width, paneWidth),
+    y: clamp(c.y, height, paneHeight)
+  })
+  const coversNode = r =>
+    r.x < box.x2 && r.x + width > box.x1 &&
+    r.y < box.y2 && r.y + height > box.y1
+
+  for (const c of ranked) {
+    const r = clampedRect(c)
+    if (!coversNode(r)) return r
+  }
+  return clampedRect(ranked[0])
 }

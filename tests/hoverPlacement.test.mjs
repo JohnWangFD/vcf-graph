@@ -51,3 +51,15 @@ test('card never overlaps node on chosen side', () => {
   const result = placeHoverCard({ ...base, x: 60, y: 200 })
   assert.ok(result.x >= 60 + base.radius + base.gap)
 })
+
+test('overlap guard skips a side whose clamped card would cover the node', () => {
+  const result = placeHoverCard({
+    x: 259, y: 148, radius: 20, width: 200, height: 300,
+    paneWidth: 600, paneHeight: 500, gap: 25, pad: 8
+  })
+  assert.deepEqual(result, { x: 304, y: 8 })
+  const overlapsNode =
+    result.x < 259 + 20 + 25 && result.x + 200 > 259 - 20 - 25 &&
+    result.y < 148 + 20 + 25 && result.y + 300 > 148 - 20 - 25
+  assert.equal(overlapsNode, false)
+})
