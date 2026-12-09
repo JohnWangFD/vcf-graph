@@ -7,6 +7,7 @@ import Sidebar from './components/Sidebar.jsx'
 import DetailPanel from './components/DetailPanel.jsx'
 
 const EMPTY_FILTERS = { hiddenCategories: [], collapseCategories: false, requireAllCategoriesVisible: false, onlyOwnedCompanies: false }
+const HOVER_GAP = 50 // keeps the mouse cursor clear of the hover-card photo
 
 export default function App () {
   const [contacts, setContacts] = useState([])
@@ -36,7 +37,7 @@ export default function App () {
     }
     const parent = el.offsetParent || el.parentElement
     const pad = 8
-    const off = 12
+    const off = HOVER_GAP
     const cw = parent?.clientWidth || window.innerWidth
     const ch = parent?.clientHeight || window.innerHeight
     const w = el.offsetWidth
@@ -360,8 +361,8 @@ export default function App () {
             className="hover-card"
             ref={hoverCardRef}
             style={{
-              left: (hoverXY ? hoverXY.x : hover.pos.x + 12),
-              top: (hoverXY ? hoverXY.y : hover.pos.y + 12)
+              left: (hoverXY ? hoverXY.x : hover.pos.x + HOVER_GAP),
+              top: (hoverXY ? hoverXY.y : hover.pos.y + HOVER_GAP)
             }}
           >
             {hover.data.kind === 'person' && hover.data.contact && (
