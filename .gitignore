@@ -16,6 +16,11 @@ dist-ssr
 backend/target/
 positions.json
 
+# Generated packaging output and local agent state
+appimage/
+.superpowers/
+src-tauri/icons/*.jpg
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
