@@ -34,8 +34,12 @@ export async function setRoot(path) {
   return r.json()
 }
 
-export async function recomputeLayout() {
-  const r = await fetch(`${BASE}/api/layout?recompute=1`)
+export async function recomputeLayout ({ hiddenCategories = [], requireAllCategoriesVisible = false } = {}) {
+  const r = await fetch(`${BASE}/api/layout?recompute=1`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ hiddenCategories, requireAllCategoriesVisible })
+  })
   if (!r.ok) throw new Error('HTTP ' + r.status)
   return r.json()
 }
