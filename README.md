@@ -4,6 +4,8 @@ An interactive **person ↔ category graph** for a folder of vCards. Point it at
 directory of `.vcf` files and it lays them out as a clustered map: people are
 nodes, categories are nodes, and a person is linked to their leaf category.
 
+![VcfGraph overview](docs/images/vcfgraph-overview.jpg)
+
 ## Features
 
 - WebGL graph with pan/zoom, hover highlighting, click selection and node dragging
