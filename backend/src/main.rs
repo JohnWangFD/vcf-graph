@@ -6,7 +6,7 @@ use hyper::service::{make_service_fn, service_fn};
 use hyper::{Body, Method, Request, Response, Server, StatusCode};
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -840,21 +840,134 @@ fn migrate_legacy_uid(attachments_base: &Path, c: Contact) -> Contact {
     updated
 }
 
+/// One log line per duplicated UID, listing every file that carries it:
+/// `/path/a.vcf /path/b.vcf duplicate uid in scan`.
+fn duplicate_uid_log_lines(uid_paths: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+    let mut groups: Vec<Vec<String>> = uid_paths
+        .values()
+        .filter(|paths| paths.len() > 1)
+        .cloned()
+        .collect();
+    for paths in &mut groups {
+        paths.sort();
+    }
+    groups.sort();
+    groups
+        .into_iter()
+        .map(|paths| format!("{} duplicate uid in scan", paths.join(" ")))
+        .collect()
+}
+
+/// Gives a card without a UID a fresh one and renames its file to `<UID>.vcf`,
+/// moving any stem-named attachments folder along with it. Cards that already
+/// have a UID are returned unchanged. If the existing filename is itself a
+/// UUID, it is adopted so the file and attachments keep their paths.
+fn ensure_uid(attachments_base: &Path, c: Contact, taken: &HashMap<String, Contact>) -> Contact {
+    if c.has_uid && !c.uid.trim().is_empty() {
+        return c;
+    }
+    let old_path = PathBuf::from(&c.file_path);
+    let Some(parent) = old_path.parent() else {
+        eprintln!("uid add skipped (no parent dir): {}", old_path.display());
+        return c;
+    };
+    let stem = old_path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+
+    let adopt = is_safe_attachment_owner_id(&stem)
+        && !stem.starts_with('_')
+        && !taken.contains_key(&stem);
+
+    let new_uid = if adopt {
+        stem.clone()
+    } else {
+        let mut chosen = String::new();
+        let mut guard = 0;
+        loop {
+            let candidate = generate_uuid_v4();
+            let candidate_path = parent.join(format!("{}.vcf", candidate));
+            if taken.contains_key(&candidate)
+                || candidate_path.exists()
+                || person_attachments_dir(attachments_base, &candidate).exists()
+            {
+                guard += 1;
+                if guard >= 16 {
+                    eprintln!("uid add skipped (no free target): {}", old_path.display());
+                    return c;
+                }
+                continue;
+            }
+            chosen = candidate;
+            break;
+        }
+        chosen
+    };
+
+    let new_path = parent.join(format!("{}.vcf", new_uid));
+    let raw = match fs::read_to_string(&old_path) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("uid add read failed {}: {}", old_path.display(), e);
+            return c;
+        }
+    };
+    if let Err(e) = fs::write(&new_path, set_uid_line(&raw, &new_uid)) {
+        eprintln!("uid add write failed {} -> {}: {}", old_path.display(), new_path.display(), e);
+        return c;
+    }
+    if old_path != new_path {
+        if let Err(e) = move_attachments_dir(attachments_base, &stem, &new_uid) {
+            let _ = fs::remove_file(&new_path);
+            eprintln!(
+                "uid add attachment move failed {} -> {}: {}",
+                stem, new_uid, e
+            );
+            return c;
+        }
+        if let Err(e) = fs::remove_file(&old_path) {
+            let _ = fs::remove_file(&new_path);
+            let _ = move_attachments_dir(attachments_base, &new_uid, &stem);
+            eprintln!("uid add old vcf remove failed {}: {}", old_path.display(), e);
+            return c;
+        }
+    }
+
+    let mut updated = c;
+    updated.uid = new_uid.clone();
+    updated.id = new_uid.clone();
+    updated.has_uid = true;
+    updated.file_path = new_path.to_string_lossy().to_string();
+    eprintln!("uid added: {} -> {}", old_path.display(), new_path.display());
+    updated
+}
+
 fn load_all(scan_root: &Path, attachments_base: &Path) -> HashMap<String, Contact> {
     let mut map = HashMap::new();
+    let mut uid_paths: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for entry in WalkDir::new(scan_root).into_iter().filter_map(|e| e.ok()) {
         let path = entry.path();
         let is_hidden = path.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with('.')).unwrap_or(false);
         if path.extension().map(|e| e == "vcf").unwrap_or(false) {
             if let Some(c) = parse_vcard(&path.to_path_buf()) {
-                let c = if is_hidden { c } else { migrate_legacy_uid(attachments_base, c) };
+                let c = if is_hidden {
+                    c
+                } else {
+                    let c = migrate_legacy_uid(attachments_base, c);
+                    ensure_uid(attachments_base, c, &map)
+                };
+                uid_paths.entry(c.uid.clone()).or_default().push(c.file_path.clone());
                 if map.contains_key(&c.uid) {
-                    eprintln!("uid migration/load skipped (duplicate uid in scan): {}", c.uid);
                     continue;
                 }
                 map.insert(c.uid.clone(), c);
             }
         }
+    }
+    for line in duplicate_uid_log_lines(&uid_paths) {
+        eprintln!("{}", line);
     }
     map
 }
@@ -4937,5 +5050,134 @@ mod filtered_layout_tests {
         let out = filter_layout_db(&db, &["cat:family".to_string()], false);
         assert_eq!(out.len(), 1);
         assert!(out["a"].categories.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod uid_scan_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn tmp(name: &str) -> PathBuf {
+        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let p = std::env::temp_dir().join(format!("kg-uid-scan-{name}-{n}"));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(p.join("attachments")).unwrap();
+        p
+    }
+
+    #[test]
+    fn duplicate_log_lists_every_path() {
+        let mut paths = BTreeMap::new();
+        paths.insert(
+            "uid-1".to_string(),
+            vec![
+                "/cards/c.vcf".to_string(),
+                "/cards/a.vcf".to_string(),
+                "/cards/b.vcf".to_string(),
+            ],
+        );
+        paths.insert("uid-2".to_string(), vec!["/cards/single.vcf".to_string()]);
+
+        assert_eq!(
+            duplicate_uid_log_lines(&paths),
+            vec![
+                "/cards/a.vcf /cards/b.vcf /cards/c.vcf duplicate uid in scan".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_uid_is_added_and_file_renamed() {
+        let root = tmp("add");
+        let dir = root.join("cards");
+        fs::create_dir_all(&dir).unwrap();
+        let old_path = dir.join("john.vcf");
+        fs::write(
+            &old_path,
+            "BEGIN:VCARD\nVERSION:4.0\nFN:John Doe\nN:Doe;John;;;\nEND:VCARD\n",
+        )
+        .unwrap();
+        let contact = parse_vcard(&old_path).unwrap();
+        assert!(!contact.has_uid);
+
+        let updated = ensure_uid(&root, contact, &HashMap::new());
+
+        assert!(updated.has_uid);
+        assert_ne!(updated.uid, "john");
+        assert_eq!(
+            updated.file_path,
+            dir.join(format!("{}.vcf", updated.uid)).to_string_lossy()
+        );
+        assert!(!old_path.exists());
+        assert!(PathBuf::from(&updated.file_path).exists());
+        let raw = fs::read_to_string(&updated.file_path).unwrap();
+        assert!(raw.contains(&format!("UID:{}", updated.uid)));
+        assert!(raw.contains("FN:John Doe"));
+        assert_eq!(parse_vcard(&PathBuf::from(&updated.file_path)).unwrap().uid, updated.uid);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_uid_moves_stem_attachment_folder() {
+        let root = tmp("move");
+        let dir = root.join("cards");
+        fs::create_dir_all(&dir).unwrap();
+        let old_path = dir.join("jane.vcf");
+        fs::write(&old_path, "BEGIN:VCARD\nVERSION:4.0\nFN:Jane\nEND:VCARD\n").unwrap();
+        let old_att = person_attachments_dir(&root, "jane");
+        fs::create_dir_all(&old_att).unwrap();
+        fs::write(old_att.join("note.md"), "hi").unwrap();
+        let contact = parse_vcard(&old_path).unwrap();
+
+        let updated = ensure_uid(&root, contact, &HashMap::new());
+
+        assert!(!old_att.exists());
+        assert_eq!(
+            fs::read_to_string(person_attachments_dir(&root, &updated.uid).join("note.md")).unwrap(),
+            "hi"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn existing_uid_is_untouched() {
+        let root = tmp("keep");
+        let dir = root.join("cards");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kept.vcf");
+        let raw = "BEGIN:VCARD\nVERSION:4.0\nUID:keep-uid\nFN:Keep\nEND:VCARD\n";
+        fs::write(&path, raw).unwrap();
+        let contact = parse_vcard(&path).unwrap();
+
+        let updated = ensure_uid(&root, contact, &HashMap::new());
+
+        assert_eq!(updated.uid, "keep-uid");
+        assert_eq!(updated.file_path, path.to_string_lossy());
+        assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uuid_filename_is_adopted_without_rename() {
+        let root = tmp("adopt");
+        let dir = root.join("cards");
+        fs::create_dir_all(&dir).unwrap();
+        let uid = "550e8400-e29b-41d4-a716-446655440000";
+        let path = dir.join(format!("{}.vcf", uid));
+        let raw = "BEGIN:VCARD\nVERSION:4.0\nFN:Adopt Me\nEND:VCARD\n";
+        fs::write(&path, raw).unwrap();
+        let contact = parse_vcard(&path).unwrap();
+
+        let updated = ensure_uid(&root, contact, &HashMap::new());
+
+        assert_eq!(updated.uid, uid);
+        assert!(updated.has_uid);
+        assert_eq!(updated.file_path, path.to_string_lossy());
+        assert!(fs::read_to_string(&path).unwrap().contains(&format!("UID:{}", uid)));
+        let _ = fs::remove_dir_all(&root);
     }
 }
