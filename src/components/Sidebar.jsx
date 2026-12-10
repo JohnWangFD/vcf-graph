@@ -3,6 +3,8 @@ import CategoryPicker from './CategoryPicker.jsx'
 import { upcomingEvents } from '../lib/dates.js'
 import { extractUpcomingTodos } from '../lib/todoNote.js'
 
+const PREVIEW_COUNT = 3
+
 export default function Sidebar ({
   stats, categories, filters,
   onToggleCategory, onDisableAllCategories, onEnableAllCategories, onOnlyOwnedCompaniesChange,
@@ -18,6 +20,8 @@ export default function Sidebar ({
   const [newCats, setNewCats] = useState([])
   const [creating, setCreating] = useState(false)
   const [categoryFilter, setCategoryFilter] = useState('')
+  const [todosExpanded, setTodosExpanded] = useState(false)
+  const [eventsExpanded, setEventsExpanded] = useState(false)
 
   const upcoming = useMemo(() => upcomingEvents(contacts || []), [contacts])
   const upcomingTodos = useMemo(() => extractUpcomingTodos(contacts || []), [contacts])
@@ -249,8 +253,20 @@ export default function Sidebar ({
         </div>
         {upcomingTodos.length > 0 && (
           <div className="upcoming">
-            <div className="upcoming-title">Todo</div>
-            {upcomingTodos.map((t, i) => (
+            <div className="upcoming-head">
+              <span className="upcoming-title">Todo</span>
+              {upcomingTodos.length > PREVIEW_COUNT && (
+                <button
+                  type="button"
+                  className="upcoming-toggle"
+                  aria-expanded={todosExpanded}
+                  onClick={() => setTodosExpanded(v => !v)}
+                >
+                  {todosExpanded ? 'hide' : 'more'}
+                </button>
+              )}
+            </div>
+            {(todosExpanded ? upcomingTodos : upcomingTodos.slice(0, PREVIEW_COUNT)).map((t, i) => (
               <button
                 key={`${t.contactId}-${t.date}-${t.time}-${i}`}
                 type="button"
@@ -265,8 +281,20 @@ export default function Sidebar ({
         )}
         {upcoming.length > 0 && (
           <div className="upcoming">
-            <div className="upcoming-title">Birthday / Anniversary</div>
-            {upcoming.map(e => (
+            <div className="upcoming-head">
+              <span className="upcoming-title">Birthday / Anniversary</span>
+              {upcoming.length > PREVIEW_COUNT && (
+                <button
+                  type="button"
+                  className="upcoming-toggle"
+                  aria-expanded={eventsExpanded}
+                  onClick={() => setEventsExpanded(v => !v)}
+                >
+                  {eventsExpanded ? 'hide' : 'more'}
+                </button>
+              )}
+            </div>
+            {(eventsExpanded ? upcoming : upcoming.slice(0, PREVIEW_COUNT)).map(e => (
               <button
                 key={`${e.contactId}-${e.kind}-${e.when}`}
                 type="button"
