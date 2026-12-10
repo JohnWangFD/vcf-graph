@@ -309,7 +309,6 @@ export default function GraphView({
     function nodeVisible(id, attr) {
       const f = filtersRef.current || {}
       const hiddenCats = new Set(f.hiddenCategories || [])
-      const collapse = !!f.collapseCategories
       if (isCategoryKind(attr.kind)) {
         let cur = id
         while (cur && g.nodes.has(cur)) { if (hiddenCats.has(cur)) return false; cur = g.nodes.get(cur).parent }
@@ -322,11 +321,8 @@ export default function GraphView({
       }
       const tags = attr.tags || []
       const isTagHidden = t => { let cur=t; while(cur && g.nodes.has(cur)){ if(hiddenCats.has(cur)) return true; cur=g.nodes.get(cur).parent } return false }
-      const requireAll = !!f.requireAllCategoriesVisible
-      const tagHidden = tags.length > 0 && (requireAll ? tags.some(isTagHidden) : tags.every(isTagHidden))
+      const tagHidden = tags.length > 0 && tags.every(isTagHidden)
       if (tagHidden) return false
-      const onlyUncategorized = tags.length === 1 && tags[0] === 'cat:__uncategorized__'
-      if (collapse && tags.length && !onlyUncategorized) return false
       if (f.onlyOwnedCompanies && !attr.hasOwnedCompanies) return false
       return true
     }

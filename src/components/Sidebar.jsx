@@ -5,7 +5,7 @@ import { extractUpcomingTodos } from '../lib/todoNote.js'
 
 export default function Sidebar ({
   stats, categories, filters,
-  onToggleCategory, onDisableAllCategories, onEnableAllCategories, onCollapseChange, onRequireAllCategoriesVisibleChange, onOnlyOwnedCompaniesChange,
+  onToggleCategory, onDisableAllCategories, onEnableAllCategories, onOnlyOwnedCompaniesChange,
   search, onSearchChange,
   showHiddenVcfs, onToggleShowHiddenVcfs,
   onRelayout, onFit, onReload, onCreateContact, folders, onSelectFolder, hasData, error, loading,
@@ -296,22 +296,6 @@ export default function Sidebar ({
             onChange={e => onOnlyOwnedCompaniesChange(e.target.checked)}
           />
           Only contacts with owned companies
-        </label>
-        <label className="check">
-          <input
-            type="checkbox"
-            checked={filters.collapseCategories}
-            onChange={e => onCollapseChange(e.target.checked)}
-          />
-          Collapse categories
-        </label>
-        <label className="check">
-          <input
-            type="checkbox"
-            checked={!!filters.requireAllCategoriesVisible}
-            onChange={e => onRequireAllCategoriesVisibleChange(e.target.checked)}
-          />
-          Show person when all categories show
         </label>
       </section>
 

@@ -7,7 +7,7 @@ import GraphView from './components/GraphView.jsx'
 import Sidebar from './components/Sidebar.jsx'
 import DetailPanel from './components/DetailPanel.jsx'
 
-const EMPTY_FILTERS = { hiddenCategories: [], collapseCategories: false, requireAllCategoriesVisible: false, onlyOwnedCompanies: false }
+const EMPTY_FILTERS = { hiddenCategories: [], onlyOwnedCompanies: false }
 const HOVER_GAP = 12 // clearance between the hovered node's edge and the hover card
 
 export default function App () {
@@ -128,8 +128,6 @@ export default function App () {
   const enableAllCategories = () =>
     setFilters(f => ({ ...f, hiddenCategories: [] }))
 
-  const setCollapse = v => setFilters(f => ({ ...f, collapseCategories: v }))
-  const setRequireAllCategoriesVisible = v => setFilters(f => ({ ...f, requireAllCategoriesVisible: v }))
   const setOnlyOwnedCompanies = v => setFilters(f => ({ ...f, onlyOwnedCompanies: v }))
 
   const focusPerson = contact => {
@@ -297,14 +295,12 @@ export default function App () {
         onToggleCategory={toggleCategory}
         onDisableAllCategories={disableAllCategories}
         onEnableAllCategories={enableAllCategories}
-        onCollapseChange={setCollapse}
-        onRequireAllCategoriesVisibleChange={setRequireAllCategoriesVisible}
         onOnlyOwnedCompaniesChange={setOnlyOwnedCompanies}
         search={search}
         onSearchChange={setSearch}
         showHiddenVcfs={showHiddenVcfs}
         onToggleShowHiddenVcfs={() => setShowHiddenVcfs(v => !v)}
-        onRelayout={async () => { try { const pos = await recomputeLayout({ hiddenCategories: filters.hiddenCategories, requireAllCategoriesVisible: filters.requireAllCategoriesVisible }); setPositions(pos) } catch(e){} ; actionsRef.current?.relayout() }}
+        onRelayout={async () => { try { const pos = await recomputeLayout({ hiddenCategories: filters.hiddenCategories }); setPositions(pos) } catch(e){} ; actionsRef.current?.relayout() }}
         onFit={() => actionsRef.current?.fit()}
         onReload={() => load()}
         onCreateContact={onCreateContact}
