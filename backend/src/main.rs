@@ -1183,6 +1183,156 @@ fn serialize_vcard_v3(c: &Contact) -> String {
     out
 }
 
+/// Dotted category path behind a frontend category id: cat:l1, sub:l1.l2,
+/// sub2:l1.l2.l3. Returns None for ids that are not category ids.
+fn category_id_path(id: &str) -> Option<&str> {
+    id.strip_prefix("sub2:")
+        .or_else(|| id.strip_prefix("sub:"))
+        .or_else(|| id.strip_prefix("cat:"))
+}
+
+/// Contacts related to a category id, excluding hidden cards. A category owns
+/// every contact whose category path equals it or continues below it, so a
+/// parent includes its descendants (matching the member count in the panel).
+/// `cat:__uncategorized__` is the virtual category of contacts with no tags.
+fn category_related_contacts(db: &HashMap<String, Contact>, category_id: &str) -> Vec<Contact> {
+    let uncategorized = category_id == "cat:__uncategorized__";
+    let path = if uncategorized { None } else { category_id_path(category_id) };
+    let mut out: Vec<Contact> = db
+        .values()
+        .filter_map(|c| {
+            if c.hidden {
+                return None;
+            }
+            if uncategorized {
+                return if c.categories.is_empty() { Some(c.clone()) } else { None };
+            }
+            let p = path?;
+            let prefix = format!("{}.", p);
+            let related = c.categories.iter().any(|cat| {
+                let cat = cat.trim();
+                !cat.is_empty() && (cat == p || cat.starts_with(&prefix))
+            });
+            if related { Some(c.clone()) } else { None }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.uid.cmp(&b.uid))
+    });
+    out
+}
+
+/// Concatenates vCard 3.0 cards into one file; Android contacts imports every
+/// VCARD block in the bundled file.
+fn build_vcard_bundle(contacts: &[Contact]) -> String {
+    let mut out = String::new();
+    for (i, c) in contacts.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&serialize_vcard_v3(c));
+    }
+    out
+}
+
+/// Filename-safe export name. Keeps Unicode letters and digits, collapses runs
+/// of unsafe characters into `_`, and truncates by characters (not bytes).
+fn sanitize_export_name(raw: &str, fallback: &str, max: usize) -> String {
+    let mut s: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while s.contains("__") {
+        s = s.replace("__", "_");
+    }
+    let s = s.trim_matches('_').to_string();
+    let mut out = if s.is_empty() { fallback.to_string() } else { s };
+    if out.chars().count() > max {
+        out = out.chars().take(max).collect();
+    }
+    out
+}
+
+/// Pushes one vCard payload to Download and opens the Android import screen.
+fn adb_push_vcard_and_import(file_name: &str, content: &str) -> Result<serde_json::Value, String> {
+    let tmp = std::env::temp_dir().join(format!("vcfgraph-{}-{}", std::process::id(), file_name));
+    if let Err(e) = std::fs::write(&tmp, content.as_bytes()) {
+        return Err(format!("write temp vcf failed: {}", e));
+    }
+    let remote = format!("/sdcard/Download/{}", file_name);
+    let push = std::process::Command::new("adb")
+        .args(["push", &tmp.to_string_lossy(), &remote])
+        .output();
+    let _ = std::fs::remove_file(&tmp);
+    match push {
+        Ok(out) if out.status.success() => {}
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let msg = if !stderr.is_empty() { stderr } else { stdout };
+            return Err(format!("adb push failed: {}", msg));
+        }
+        Err(e) => return Err(format!("adb failed: {}", e)),
+    }
+
+    let mut encoded_name = String::new();
+    for b in file_name.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => encoded_name.push(b as char),
+            _ => encoded_name.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    let uri = format!(
+        "content://com.android.externalstorage.documents/document/primary%3ADownload%2F{}",
+        encoded_name
+    );
+    let import = std::process::Command::new("adb")
+        .args([
+            "shell",
+            "am",
+            "start",
+            "-a",
+            "android.intent.action.VIEW",
+            "-t",
+            "text/vcard",
+            "-d",
+            &uri,
+            "--grant-read-uri-permission",
+        ])
+        .output();
+    let (import_ok, import_msg) = match import {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (true, stdout)
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let msg = if !stderr.is_empty() { stderr } else { stdout };
+            (false, msg)
+        }
+        Err(e) => (false, format!("adb failed: {}", e)),
+    };
+    Ok(serde_json::json!({
+        "ok": true,
+        "pushed": true,
+        "import_started": import_ok,
+        "name": file_name,
+        "remote_path": remote,
+        "import_message": import_msg,
+    }))
+}
+
 fn chrono_now() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
@@ -3588,6 +3738,46 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
         return Ok(json_response(StatusCode::OK, &updated));
     }
 
+    // POST /api/categories/export-android  { "categoryId": "cat:family" }
+    if method == Method::POST && path == "/api/categories/export-android" {
+        let body_bytes = hyper::body::to_bytes(req.into_body()).await.unwrap_or_default();
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct CategoryExportRequest { category_id: String }
+        let payload: CategoryExportRequest = match serde_json::from_slice(&body_bytes) {
+            Ok(v) => v,
+            Err(_) => return Ok(text_response(StatusCode::BAD_REQUEST, "bad json")),
+        };
+        let contacts = {
+            let st = state.lock().unwrap();
+            category_related_contacts(&st.db, &payload.category_id)
+        };
+        if contacts.is_empty() {
+            return Ok(json_response(StatusCode::OK, &serde_json::json!({
+                "ok": false,
+                "error": "no visible contacts in this category"
+            })));
+        }
+        let path_name = if payload.category_id == "cat:__uncategorized__" {
+            "uncategorized"
+        } else {
+            category_id_path(&payload.category_id).unwrap_or("category")
+        };
+        let file_name = format!(
+            "{}-{}.vcf",
+            sanitize_export_name(path_name, "category", 60),
+            contacts.len()
+        );
+        let mut body = match adb_push_vcard_and_import(&file_name, &build_vcard_bundle(&contacts)) {
+            Ok(v) => v,
+            Err(e) => serde_json::json!({ "ok": false, "error": e }),
+        };
+        if body.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            body["count"] = serde_json::json!(contacts.len());
+        }
+        return Ok(json_response(StatusCode::OK, &body));
+    }
+
     // ---- Attachments / log (convention: <root>/attachments/<uid>/log.md, fallback read note.md) ----
     if path.starts_with("/api/contacts/") {
         let rest = &path["/api/contacts/".len()..];
@@ -3850,69 +4040,16 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
                 let Some(c) = st.db.get(&id).cloned() else { return Ok(not_found()); };
                 c
             };
-            let v3 = serialize_vcard_v3(&contact);
-            let sanitize = |raw: &str, fallback: &str, max: usize| -> String {
-                let mut s: String = raw.trim().chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' }).collect();
-                while s.contains("__") { s = s.replace("__", "_"); }
-                let s = s.trim_matches('_').to_string();
-                let mut out = if s.is_empty() { fallback.to_string() } else { s };
-                if out.len() > max { out.truncate(max); }
-                out
+            let file_name = format!(
+                "{}-{}.vcf",
+                sanitize_export_name(&contact.name, "contact", 60),
+                sanitize_export_name(&contact.uid, "no-uid", 64)
+            );
+            let body = match adb_push_vcard_and_import(&file_name, &serialize_vcard_v3(&contact)) {
+                Ok(v) => v,
+                Err(e) => serde_json::json!({ "ok": false, "error": e }),
             };
-            let fn_part = sanitize(&contact.name, "contact", 60);
-            let uid_part = sanitize(&contact.uid, "no-uid", 64);
-            let file_name = format!("{}-{}.vcf", fn_part, uid_part);
-            let tmp = std::env::temp_dir().join(format!("vcfgraph-{}-{}", std::process::id(), file_name));
-            if let Err(e) = std::fs::write(&tmp, v3.as_bytes()) {
-                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": false, "error": format!("write temp vcf failed: {}", e) })));
-            }
-            let remote = format!("/sdcard/Download/{}", file_name);
-            let push = std::process::Command::new("adb").args(["push", &tmp.to_string_lossy(), &remote]).output();
-            let _ = std::fs::remove_file(&tmp);
-            match push {
-                Ok(out) if out.status.success() => {}
-                Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    let msg = if !stderr.is_empty() { stderr } else { stdout };
-                    return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": false, "error": format!("adb push failed: {}", msg) })));
-                }
-                Err(e) => {
-                    return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": false, "error": format!("adb failed: {}", e) })));
-                }
-            }
-            let mut encoded_name = String::new();
-            for b in file_name.bytes() {
-                match b {
-                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => encoded_name.push(b as char),
-                    _ => encoded_name.push_str(&format!("%{:02X}", b)),
-                }
-            }
-            let uri = format!("content://com.android.externalstorage.documents/document/primary%3ADownload%2F{}", encoded_name);
-            let import = std::process::Command::new("adb")
-                .args(["shell", "am", "start", "-a", "android.intent.action.VIEW", "-t", "text/vcard", "-d", &uri, "--grant-read-uri-permission"])
-                .output();
-            let (import_ok, import_msg) = match import {
-                Ok(out) if out.status.success() => {
-                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    (true, stdout)
-                }
-                Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    let msg = if !stderr.is_empty() { stderr } else { stdout };
-                    (false, msg)
-                }
-                Err(e) => (false, format!("adb failed: {}", e)),
-            };
-            return Ok(json_response(StatusCode::OK, &serde_json::json!({
-                "ok": true,
-                "pushed": true,
-                "import_started": import_ok,
-                "name": file_name,
-                "remote_path": remote,
-                "import_message": import_msg,
-            })));
+            return Ok(json_response(StatusCode::OK, &body));
         }
 
         // POST /api/contacts/:id/hide-vcf
@@ -5179,5 +5316,118 @@ mod uid_scan_tests {
         assert_eq!(updated.file_path, path.to_string_lossy());
         assert!(fs::read_to_string(&path).unwrap().contains(&format!("UID:{}", uid)));
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod category_export_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn contact(uid: &str, name: &str, categories: &[&str], hidden: bool) -> Contact {
+        Contact {
+            id: uid.to_string(),
+            uid: uid.to_string(),
+            has_uid: true,
+            file_path: format!("/vault/{}.vcf", uid),
+            n: String::new(),
+            name: name.to_string(),
+            first_name: String::new(),
+            last_name: String::new(),
+            org: String::new(),
+            dept: String::new(),
+            title: String::new(),
+            role: String::new(),
+            nickname: String::new(),
+            note: String::new(),
+            url: String::new(),
+            bday: String::new(),
+            anniversary: String::new(),
+            photo: String::new(),
+            phones: vec![],
+            emails: vec![],
+            addresses: vec![],
+            categories: categories.iter().map(|s| s.to_string()).collect(),
+            related: vec![],
+            private_fields: vec![],
+            extras: vec![],
+            photo_b64: None,
+            photo_type: None,
+            hidden,
+        }
+    }
+
+    fn db(items: Vec<Contact>) -> HashMap<String, Contact> {
+        items.into_iter().map(|c| (c.uid.clone(), c)).collect()
+    }
+
+    fn uids(items: &[Contact]) -> HashSet<String> {
+        items.iter().map(|c| c.uid.clone()).collect()
+    }
+
+    #[test]
+    fn parent_includes_itself_and_descendants() {
+        let map = db(vec![
+            contact("a", "A", &["family"], false),
+            contact("b", "B", &["family.immediate"], false),
+            contact("c", "C", &["family.immediate.kids"], false),
+            contact("d", "D", &["work"], false),
+            contact("e", "E", &["family2"], false),
+        ]);
+        let got = category_related_contacts(&map, "cat:family");
+        assert_eq!(uids(&got), HashSet::from(["a".into(), "b".into(), "c".into()]));
+    }
+
+    #[test]
+    fn subcategory_excludes_siblings() {
+        let map = db(vec![
+            contact("a", "A", &["family.immediate"], false),
+            contact("b", "B", &["family.extended"], false),
+            contact("c", "C", &["family.immediate.kids"], false),
+        ]);
+        let got = category_related_contacts(&map, "sub:family.immediate");
+        assert_eq!(uids(&got), HashSet::from(["a".into(), "c".into()]));
+    }
+
+    #[test]
+    fn uncategorized_selects_only_untagged() {
+        let map = db(vec![
+            contact("a", "A", &[], false),
+            contact("b", "B", &["work"], false),
+            contact("c", "C", &[], true),
+        ]);
+        let got = category_related_contacts(&map, "cat:__uncategorized__");
+        assert_eq!(uids(&got), HashSet::from(["a".into()]));
+    }
+
+    #[test]
+    fn hidden_contacts_are_excluded() {
+        let map = db(vec![
+            contact("a", "A", &["work"], false),
+            contact("b", "B", &["work"], true),
+        ]);
+        let got = category_related_contacts(&map, "cat:work");
+        assert_eq!(uids(&got), HashSet::from(["a".into()]));
+    }
+
+    #[test]
+    fn bundle_has_one_begin_vcard_per_contact() {
+        let contacts = vec![
+            contact("a", "A", &["work"], false),
+            contact("b", "B", &["work"], false),
+        ];
+        let bundle = build_vcard_bundle(&contacts);
+        assert_eq!(bundle.matches("BEGIN:VCARD").count(), 2);
+        assert_eq!(bundle.matches("END:VCARD").count(), 2);
+        assert!(bundle.contains("UID:a"));
+        assert!(bundle.contains("UID:b"));
+    }
+
+    #[test]
+    fn sanitize_keeps_unicode_and_truncates_by_chars() {
+        let name = sanitize_export_name("家庭/朋友", "category", 60);
+        assert_eq!(name, "家庭_朋友");
+        let long = "家".repeat(80);
+        assert_eq!(sanitize_export_name(&long, "category", 60).chars().count(), 60);
     }
 }

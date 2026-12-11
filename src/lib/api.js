@@ -146,6 +146,16 @@ export async function exportContactAndroid(id) {
   return r.json()
 }
 
+export async function exportCategoryAndroid(categoryId) {
+  const r = await fetch(`${BASE}/api/categories/export-android`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ categoryId })
+  })
+  if (!r.ok) throw new Error(await r.text().catch(() => 'HTTP ' + r.status))
+  return r.json()
+}
+
 export async function importCallLog(id) {
   const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/call-log-import`, { method: 'POST' })
   if (!r.ok) throw new Error(await r.text().catch(() => 'HTTP ' + r.status))

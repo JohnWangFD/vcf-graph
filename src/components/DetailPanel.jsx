@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import QRCode from 'react-qr-code'
-import { fetchAttachments, fetchContact, fetchFolders, fetchLog, hideContactVcf, moveContact, openAttachmentFolder, saveLog, attachmentUrl, smartCall, endCall, sendSms, pullScreenRecording, exportContactAndroid, unhideContactVcf, fetchContactSource, saveContactSource, importCallLog } from '../lib/api.js'
+import { fetchAttachments, fetchContact, fetchFolders, fetchLog, hideContactVcf, moveContact, openAttachmentFolder, saveLog, attachmentUrl, smartCall, endCall, sendSms, pullScreenRecording, exportContactAndroid, exportCategoryAndroid, unhideContactVcf, fetchContactSource, saveContactSource, importCallLog } from '../lib/api.js'
 import { appendToLog, splitTodoNote } from '../lib/todoNote.js'
 import { fileToSquareJpeg } from '../lib/image.js'
 import { contactToVcardQr } from '../lib/vcard.js'
@@ -116,6 +116,8 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
   const [pullBusy, setPullBusy] = useState('')
   const [exportBusy, setExportBusy] = useState(false)
   const [exportMsg, setExportMsg] = useState(null)
+  const [catExportBusy, setCatExportBusy] = useState(false)
+  const [catExportMsg, setCatExportMsg] = useState(null)
   const [callLogBusy, setCallLogBusy] = useState(false)
   const [callLogMsg, setCallLogMsg] = useState(null)
   const [sourceOpen, setSourceOpen] = useState(false)
@@ -190,6 +192,7 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
       setLogOpen(false)
       setLogDraft('')
       setLogError('')
+      setCatExportMsg(null)
       setAttachments(null)
       if (cat?.categoryUuid) loadAttachments(cat.categoryUuid)
     } else {
@@ -620,6 +623,30 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
     }
   }
 
+  const handleCategoryExport = async () => {
+    const categoryId = selected?.id
+    if (!categoryId || catExportBusy) return
+    setCatExportBusy(true)
+    setCatExportMsg(null)
+    try {
+      const res = await exportCategoryAndroid(categoryId)
+      if (res?.ok) {
+        const n = res.count || 0
+        const label = `${n} contact${n === 1 ? '' : 's'}`
+        const msg = res.import_started
+          ? `Pushed ${label} as ${res.name} and opened import`
+          : `Pushed ${label} to ${res.remote_path || '/sdcard/Download/'}${res.import_message ? ` (import not auto-started: ${res.import_message})` : ''}`
+        setCatExportMsg({ ok: true, text: msg })
+      } else {
+        setCatExportMsg({ ok: false, text: res?.error || 'Push failed' })
+      }
+    } catch (e) {
+      setCatExportMsg({ ok: false, text: e.message || 'Push failed' })
+    } finally {
+      setCatExportBusy(false)
+    }
+  }
+
   const openSourceEditor = async () => {
     const contactId = draft?.uid || draft?.id
     if (!contactId) return
@@ -838,6 +865,21 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
             <div className="sub">{cat.members.length} contact{cat.members.length === 1 ? '' : 's'}</div>
           </div>
         </div>
+        <div className="uid-row">
+          <button
+            className="btn sm"
+            onClick={handleCategoryExport}
+            disabled={catExportBusy || cat.members.length === 0}
+            title="Bundle this category's visible vCards, push them to /sdcard/Download/, and open Contacts import"
+          >
+            {catExportBusy ? 'Pushing…' : 'Push'}
+          </button>
+        </div>
+        {catExportMsg && (
+          <div className={`hint ${catExportMsg.ok ? '' : 'error'}`} style={{ margin: '0 12px 10px', whiteSpace: 'pre-wrap' }}>
+            {catExportMsg.text}
+          </div>
+        )}
         {attachmentsBlock}
         <div className="kv">
           <h4>Contacts</h4>
