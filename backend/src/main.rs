@@ -1,4 +1,5 @@
 #[allow(dead_code)]
+mod logyaml;
 mod layout;
 mod community;
 
