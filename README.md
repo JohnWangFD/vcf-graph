@@ -65,6 +65,13 @@ From the repository root:
 npm install          # first time only
 npm run build:bin    # builds dist/, then the release binary
 ./backend/target/release/vcfgraph --dir /path/to/vcards --open
+
+To install the release binary:
+
+```bash
+npm run build:bin
+cp backend/target/release/vcfgraph /usr/local/app/bin/vcfgraph
+```
 ```
 
 To build the two parts manually:
