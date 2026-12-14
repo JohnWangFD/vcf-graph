@@ -1577,6 +1577,22 @@ fn attachment_log_info(vault_root: &Path, uid: &str) -> (PathBuf, serde_json::Va
     (dir.join("log.md"), log)
 }
 
+fn attachment_log_yaml_info(vault_root: &Path, uid: &str) -> serde_json::Value {
+    let dir = person_attachments_dir(vault_root, uid);
+    let path = dir.join("log.yaml");
+    if !path.is_file() {
+        return serde_json::json!({ "exists": false, "size": 0, "mtime": 0, "preview": "" });
+    }
+    let content = std::fs::read_to_string(&path).unwrap_or_default();
+    let meta = std::fs::metadata(&path).ok();
+    serde_json::json!({
+        "exists": true,
+        "size": meta.as_ref().map(|m| m.len()).unwrap_or(0),
+        "mtime": meta.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0),
+        "preview": logyaml::preview(&content),
+    })
+}
+
 fn attachment_list_for(vault_root: &Path, uid: &str) -> serde_json::Value {
     let dir = person_attachments_dir(vault_root, uid);
     let (_log_write_path, log) = attachment_log_info(vault_root, uid);
@@ -1586,7 +1602,7 @@ fn attachment_list_for(vault_root: &Path, uid: &str) -> serde_json::Value {
         for entry in entries.filter_map(|e| e.ok()) {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name == "log.md" || name == "note.md" { continue; }
+            if name == "log.md" || name == "note.md" || name == "log.yaml" || name == "log.yaml.bak" { continue; }
             if name.starts_with('.') { continue; }
             let Ok(ft) = entry.file_type() else { continue };
             if !ft.is_file() { continue; }
@@ -1610,6 +1626,7 @@ fn attachment_list_for(vault_root: &Path, uid: &str) -> serde_json::Value {
         "uid": uid,
         "dir": rel_dir.to_string_lossy(),
         "log": log,
+        "log_yaml": attachment_log_yaml_info(vault_root, uid),
         "files": files,
     })
 }
@@ -4931,6 +4948,36 @@ mod attachment_tests {
         assert_eq!(files.len(), 2);
         assert_eq!(files[0]["name"], "a.png");
         assert_eq!(files[1]["name"], "b.pdf");
+    }
+
+    #[test]
+    fn list_hides_log_yaml_and_previews_it() {
+        let root = tmp("logyaml");
+        let uid = "u1";
+        let dir = person_attachments_dir(&root, uid);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("log.yaml"),
+            "reviews:\n  - time: \"2026-12-14 10:30\"\n    task: Call John\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("log.yaml.bak"), "reviews:\n").unwrap();
+        std::fs::write(dir.join("a.png"), "png").unwrap();
+
+        let v = attachment_list_for(&root, uid);
+        assert_eq!(v["log_yaml"]["exists"], true);
+        assert_eq!(v["log_yaml"]["preview"], "2026-12-14 10:30 · Call John");
+        let files = v["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["name"], "a.png");
+    }
+
+    #[test]
+    fn log_yaml_absent_reports_not_exists() {
+        let root = tmp("logyaml-none");
+        let v = attachment_list_for(&root, "u1");
+        assert_eq!(v["log_yaml"]["exists"], false);
+        assert_eq!(v["log_yaml"]["preview"], "");
     }
 
     #[test]
