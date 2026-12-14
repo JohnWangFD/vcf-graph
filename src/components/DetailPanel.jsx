@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import QRCode from 'react-qr-code'
 import { appendReviews, fetchAttachments, fetchContact, fetchFolders, fetchLogYaml, hideContactVcf, saveLogYaml, moveContact, openAttachmentFolder, attachmentUrl, smartCall, endCall, sendSms, pullScreenRecording, exportContactAndroid, exportCategoryAndroid, unhideContactVcf, fetchContactSource, saveContactSource, importCallLog } from '../lib/api.js'
-import { splitTodoNote } from '../lib/todoNote.js'
+import { parseMovedLogLine, splitTodoNote } from '../lib/todoNote.js'
 import { fileToSquareJpeg } from '../lib/image.js'
 import { contactToVcardQr } from '../lib/vcard.js'
 import { todayTodoTemplate } from '../lib/dates.js'
@@ -486,7 +486,11 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
     setNoteMsg(null)
     try {
       if (moveToLog !== '' && draft.uid) {
-        await appendReviews(draft.uid, moveToLog.split('\n').filter(l => l.trim()).map(task => ({ task, kind: 'note' })))
+        const entries = moveToLog.split('\n').filter(l => l.trim()).map(line => {
+          const { time, task } = parseMovedLogLine(line)
+          return { time: time || undefined, task: task || line.trim(), kind: 'note' }
+        })
+        await appendReviews(draft.uid, entries)
       }
       const nextDraft = { ...draft, note: keepNote }
       if (onSave) {
@@ -588,7 +592,8 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
           const ts = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`
           const line = `- ${ts} ${note}`
           try {
-            await appendReviews(pending.uid, [{ task: line.replace(/^-\s*/, ''), kind: 'note' }])
+            const { time, task } = parseMovedLogLine(line)
+            await appendReviews(pending.uid, [{ time: time || undefined, task: task || line.replace(/^-\s*/, ''), kind: 'note' }])
           } catch (e2) {
             text += ` · Log yaml failed: ${e2.message || 'unknown'}`
           }
@@ -960,7 +965,11 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
         return
       }
       if (moveToLog !== '' && draft.uid) {
-        await appendReviews(draft.uid, moveToLog.split('\n').filter(l => l.trim()).map(task => ({ task, kind: 'note' })))
+        const entries = moveToLog.split('\n').filter(l => l.trim()).map(line => {
+          const { time, task } = parseMovedLogLine(line)
+          return { time: time || undefined, task: task || line.trim(), kind: 'note' }
+        })
+        await appendReviews(draft.uid, entries)
         await loadAttachments(draft.uid)
       }
       const nextDraft = { ...draft, note: keepNote }

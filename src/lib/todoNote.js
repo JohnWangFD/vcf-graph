@@ -30,6 +30,66 @@ export function appendToLog(existing, addition) {
   return base + sep + add
 }
 
+function pad2(n) { return String(n).padStart(2, '0') }
+
+function parseAnyDateToken(raw) {
+  if (!raw) return null
+  let y, mo, d
+  if (/^\d{4}[Ww]\d{2}[1-7]$/.test(raw)) {
+    const wm = raw.match(/^(\d{4})[Ww](\d{2})([1-7])$/)
+    const conv = isoWeekToDate(+wm[1], +wm[2], +wm[3])
+    if (!conv) return null
+    y = conv.year; mo = conv.month; d = conv.day
+  } else if (/^\d{4}-[Ww]\d{2}-[1-7]$/.test(raw)) {
+    const wm = raw.match(/^(\d{4})-[Ww](\d{2})-([1-7])$/)
+    const conv = isoWeekToDate(+wm[1], +wm[2], +wm[3])
+    if (!conv) return null
+    y = conv.year; mo = conv.month; d = conv.day
+  } else if (/^\d{8}$/.test(raw)) {
+    y = +raw.slice(0, 4); mo = +raw.slice(4, 6); d = +raw.slice(6, 8)
+  } else if (/^\d{4}[-/]\d{2}[-/]\d{2}$/.test(raw)) {
+    const parts = raw.split(/[-/]/)
+    y = +parts[0]; mo = +parts[1]; d = +parts[2]
+  } else {
+    return null
+  }
+  const dt = new Date(y, mo - 1, d)
+  if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null
+  return `${y}-${pad2(mo)}-${pad2(d)}`
+}
+
+export function parseMovedLogLine(line) {
+  const raw = String(line || '').trim()
+  if (!raw) return { time: '', task: '' }
+
+  // "- [x] 2026-W50-3 communicate..." or "- [x] 2026-W50-3 14:00 communicate..."
+  const todo = raw.match(/^[-*]\s*\[[ xX]\]\s+(\S+)(?:\s+(\d{1,2}:\d{2}(?::\d{2})?))?(?:\s+(.*))?$/)
+  if (todo) {
+    const date = parseAnyDateToken(todo[1])
+    const timePart = todo[2] || ''
+    const rest = (todo[3] || '').trim()
+    if (date) {
+      return { time: timePart ? `${date} ${timePart}` : date, task: rest || raw }
+    }
+    // date token not parseable; treat token as part of task
+    const rest2 = [todo[1], todo[2], todo[3]].filter(Boolean).join(' ').trim()
+    return { time: '', task: rest2 || raw }
+  }
+
+  // "- 2026-12-14 10:30:00 regular status update" (call-end style)
+  const plain = raw.match(/^[-*]\s+(\d{4}-\d{2}-\d{2})(?:\s+(\d{1,2}:\d{2}(?::\d{2})?))?(?:\s+(.*))?$/)
+  if (plain) {
+    const date = parseAnyDateToken(plain[1])
+    const timePart = plain[2] || ''
+    const rest = (plain[3] || '').trim()
+    if (date) return { time: timePart ? `${date} ${timePart}` : date, task: rest || raw }
+  }
+
+  // strip leading bullet only
+  const stripped = raw.replace(/^[-*]\s+/, '').trim()
+  return { time: '', task: stripped || raw }
+}
+
 function dateToIsoWeek(dateLike) {
   const d = new Date(Date.UTC(
     dateLike.getUTCFullYear ? dateLike.getUTCFullYear() : dateLike.getFullYear(),

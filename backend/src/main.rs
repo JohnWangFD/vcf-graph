@@ -1549,7 +1549,7 @@ fn file_mtime_secs(path: &Path) -> u64 {
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos() as u64)
         .unwrap_or(0)
 }
 
@@ -2962,9 +2962,8 @@ fn call_entries_for_rows(
         if !name.is_empty() && name != "NULL" {
             detail.push_str(&format!(" name={}", name));
         }
-        let task = format!("- [x] {} {}", date_prefix, detail);
         let date = date_prefix.split(" (").next().unwrap_or(&date_prefix).trim().to_string();
-        out.push(call_review_entry(task, &date, &hms));
+        out.push(call_review_entry(detail, &date, &hms));
     }
     out
 }
@@ -4045,6 +4044,7 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
             return Ok(json_response(StatusCode::OK, &serde_json::json!({
                 "ok": true,
                 "imported": outcome.added,
+                "reviews_added": outcome.added,
                 "matched": matched_count,
                 "scanned": rows.len(),
                 "message": format!("Imported {} call log review(s)", outcome.added)
@@ -4203,11 +4203,19 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
                 Err(_) => return Ok(text_response(StatusCode::BAD_REQUEST, "bad json")),
             };
             let existing = std::fs::read_to_string(&path).unwrap_or_default();
-            let entries: Vec<logyaml::ReviewEntry> = body.entries.iter().map(|e| {
-                let time = e.time.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(log_now);
+            let mut entries: Vec<logyaml::ReviewEntry> = Vec::new();
+            for (i, e) in body.entries.iter().enumerate() {
+                let task = e.task.clone();
+                if task.trim().is_empty() {
+                    return Ok(json_response(StatusCode::BAD_REQUEST, &serde_json::json!({ "ok": false, "error": format!("reviews[{}].task is required", i), "path": format!("reviews[{}].task", i) })));
+                }
                 let kind = e.kind.clone().unwrap_or_else(|| "manual".to_string());
-                logyaml::new_entry(time, e.task.clone(), &kind)
-            }).collect();
+                if !matches!(kind.as_str(), "call" | "note" | "manual") {
+                    return Ok(json_response(StatusCode::BAD_REQUEST, &serde_json::json!({ "ok": false, "error": format!("reviews[{}].kind: kind must be one of call, note, manual", i), "path": format!("reviews[{}].kind", i) })));
+                }
+                let time = e.time.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(log_now);
+                entries.push(logyaml::new_entry(time, task, &kind));
+            }
             let outcome = match logyaml::append_entries(&existing, &entries) {
                 Ok(o) => o,
                 Err(e) => return Ok(json_response(StatusCode::BAD_REQUEST, &serde_json::json!({ "ok": false, "error": e.error, "path": e.path }))),
@@ -5173,14 +5181,15 @@ mod call_recording_tests {
         let phones = vec![Phone { r#type: "mobile".to_string(), value: "+15550001111".to_string() }];
         let old = format!("{}", now - 8 * 24 * 60 * 60 * 1000);
         let rows = vec![
-            row("+15550001111", &format!("{}", now - 60000), "1", "John"),
-            row("+15550001111", &format!("{}", now - 60000), "1", "John"),
+            row("+15550001111", &format!("{}", now - 60000), "1", "John"), // incoming
+            row("+15550001111", &format!("{}", now - 60000), "2", "John"), // outgoing same minute, different call
             row("0000000000", &format!("{}", now - 60000), "3", "Nobody"),
             row("+15550001111", &old, "1", "Old"),
         ];
         let entries = call_entries_for_rows(&rows, &phones, now);
         assert_eq!(entries.len(), 2);
-        assert!(entries.iter().all(|e| e.task.starts_with("- [x] ") && e.task.contains("call_log type=INCOMING ")));
+        assert!(entries[0].task.starts_with("call_log type=INCOMING "));
+        assert!(entries[1].task.starts_with("call_log type=OUTGOING "));
         let mut once = logyaml::append_entries("", &entries).unwrap();
         assert_eq!(once.added, 2);
         let outcome = logyaml::append_entries(&once.content, &entries).unwrap();
@@ -5189,8 +5198,8 @@ mod call_recording_tests {
 
     #[test]
     fn call_row_becomes_review_entry() {
-        let task = "- [x] 2026-12-14 (W50-1) call_log type=INCOMING number=15550001111 duration=0s time=10:30:15 name=John";
-        let e = call_review_entry(task.to_string(), "2026-12-14", "10:30:15");
+        let task = "call_log type=INCOMING number=15550001111 duration=0s time=10:30:15 name=John".to_string();
+        let e = call_review_entry(task.clone(), "2026-12-14", "10:30:15");
         assert_eq!(e.time, "2026-12-14 10:30:15");
         assert_eq!(e.task, task);
         assert_eq!(e.kind, "call");
@@ -5198,8 +5207,8 @@ mod call_recording_tests {
 
     #[test]
     fn call_row_without_name_uses_type_only() {
-        let task = "- [x] 2026-12-14 (W50-1) call_log type=MISSED number=15550001111 duration=0s time=10:30:15";
-        let e = call_review_entry(task.to_string(), "2026-12-14", "10:30:15");
+        let task = "call_log type=MISSED number=15550001111 duration=0s time=10:30:15".to_string();
+        let e = call_review_entry(task.clone(), "2026-12-14", "10:30:15");
         assert_eq!(e.task, task);
     }
 

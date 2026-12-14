@@ -45,9 +45,18 @@ pub fn empty_template() -> &'static str {
 /// `reviews:` must be block style so appends have an unambiguous insertion point.
 fn flow_style_reviews(content: &str) -> bool {
     content.lines().any(|line| {
-        let trimmed = line.trim_start();
-        let Some(rest) = trimmed.strip_prefix("reviews") else { return false };
-        let rest = rest.trim_start();
+        let t = line.trim();
+        let key = if t.starts_with('"') {
+            match t[1..].find('"') {
+                Some(i) => &t[0..i + 2],
+                None => return false,
+            }
+        } else {
+            if !t.starts_with("reviews") { return false; }
+            "reviews"
+        };
+        if key != "\"reviews\"" && key != "reviews" { return false; }
+        let rest = t[key.len()..].trim_start();
         let Some(rest) = rest.strip_prefix(':') else { return false };
         matches!(rest.trim_start().chars().next(), Some('[') | Some('{'))
     })
@@ -95,7 +104,9 @@ pub fn validate(content: &str) -> Result<ParsedLog, ValidationError> {
                     return Err(ValidationError::at("properties", "properties must be a list"));
                 };
                 for (i, item) in items.iter().enumerate() {
-                    out.properties.push(parse_property(item, i)?);
+                    let (name, value, warnings) = parse_property(item, i)?;
+                    out.properties.push((name, value));
+                    out.warnings.extend(warnings);
                 }
             }
             other => out.warnings.push(format!("unexpected top-level key {:?}", other)),
@@ -184,7 +195,7 @@ fn parse_review(item: &Yaml, index: usize) -> Result<(ReviewEntry, Vec<String>),
     Ok((ReviewEntry { time, task, kind, id, feedback }, warnings))
 }
 
-fn parse_property(item: &Yaml, index: usize) -> Result<(String, String), ValidationError> {
+fn parse_property(item: &Yaml, index: usize) -> Result<(String, String, Vec<String>), ValidationError> {
     let path = |field: &str| format!("properties[{}].{}", index, field);
     let Some(map) = item.as_mapping() else {
         return Err(ValidationError {
@@ -194,6 +205,7 @@ fn parse_property(item: &Yaml, index: usize) -> Result<(String, String), Validat
     };
     let mut name: Option<String> = None;
     let mut value: Option<String> = None;
+    let mut warnings: Vec<String> = Vec::new();
     for (key, node) in map {
         match key.as_str().unwrap_or_default() {
             "name" => {
@@ -208,7 +220,7 @@ fn parse_property(item: &Yaml, index: usize) -> Result<(String, String), Validat
                 };
                 value = Some(text.to_string());
             }
-            _ => {}
+            other => warnings.push(format!("unexpected key {:?} in properties[{}]", other, index)),
         }
     }
     let Some(name) = name else {
@@ -217,7 +229,7 @@ fn parse_property(item: &Yaml, index: usize) -> Result<(String, String), Validat
     let Some(value) = value else {
         return Err(ValidationError::at(&path("value"), "value is required"));
     };
-    Ok((name, value))
+    Ok((name, value, warnings))
 }
 
 #[derive(Debug)]
@@ -384,7 +396,7 @@ pub fn append_entries(content: &str, entries: &[ReviewEntry]) -> Result<AppendOu
     let mut skipped = 0usize;
     let mut pending: Vec<&ReviewEntry> = Vec::new();
     for entry in entries {
-        if parsed.reviews.iter().any(|existing| same_entry(existing, entry)) {
+        if parsed.reviews.iter().any(|existing| same_entry(existing, entry)) || pending.iter().any(|p| same_entry(p, entry)) {
             skipped += 1;
         } else {
             pending.push(entry);
@@ -763,4 +775,27 @@ mod tests {
         assert!(!path.with_extension("yaml.tmp").exists());
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn duplicate_entries_in_one_batch_are_skipped() {
+        let a = new_entry("2026-12-14 10:30:00".into(), "x".into(), "note");
+        let b = new_entry("2026-12-14 10:30:00".into(), "x".into(), "note");
+        let c = new_entry("2026-12-14 10:30:01".into(), "y".into(), "note");
+        let out = append_entries("", &[a, b, c]).unwrap();
+        assert_eq!((out.added, out.skipped), (2, 1));
+        assert_eq!(validate(&out.content).unwrap().reviews.len(), 2);
+    }
+
+    #[test]
+    fn flow_style_quoted_reviews_is_error() {
+        let e = validate("\"reviews\": [{time: t, task: x}]\n").unwrap_err();
+        assert_eq!(e.path.as_deref(), Some("reviews"));
+    }
+
+    #[test]
+    fn property_unknown_key_is_warning() {
+        let p = ok("version: 1\nreviews:\nproperties:\n  - name: a\n    value: b\n    typo: 1\n");
+        assert!(p.warnings.iter().any(|w| w.contains("typo")));
+    }
+
 }
