@@ -17,6 +17,30 @@ nodes, categories are nodes, and a person is linked to their leaf category.
 - `+ New` contact row in the sidebar
 - Light theme
 
+## Structured reviews (`log.yaml`)
+
+Each contact's `attachments/<uid>/` can hold a `log.yaml` next to the markdown
+`log.md`:
+
+```yaml
+version: 1
+reviews:
+  - time: "2026-12-14 10:30"
+    task: "task name"
+    feedback:
+      - what happened
+properties:
+  - name: ""
+    value: ""
+```
+
+The detail panel edits it as text (the `Edit log` dialog, `log.yaml` tab). The
+app appends entries (imported calls, note lines moved to the log) by splicing
+them into your file without reformatting it, so comments and layout survive.
+Invalid YAML is rejected on save with the failing path, and the previous version
+is kept as `log.yaml.bak`. Saving a stale editor gets a `409` and offers
+Reload / Overwrite instead of silently replacing someone else's edit.
+
 ## Layout
 
 ```
