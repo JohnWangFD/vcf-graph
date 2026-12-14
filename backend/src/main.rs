@@ -4036,7 +4036,7 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
             let rows = parse_call_log_rows(&stdout);
 
             let mut matched_lines: Vec<String> = Vec::new();
-            let mut review_entries: Vec<logyaml::ReviewEntry> = Vec::new();
+            let mut review_by_line: Vec<(String, logyaml::ReviewEntry)> = Vec::new();
             for row in &rows {
                 let number = row.get("number").cloned().unwrap_or_default();
                 if !phone_matches(&contact.phones, &number) { continue; }
@@ -4048,8 +4048,9 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
                 let name = row.get("name").cloned().unwrap_or_default();
                 let mut detail = format!("call_log type={} number={} duration={}s time={}", call_type, number, duration, hms);
                 if !name.is_empty() && name != "NULL" { detail.push_str(&format!(" name={}", name)); }
-                matched_lines.push(format!("- [x] {} {}", date_prefix, detail));
-                review_entries.push(call_review_entry(call_type, &name, &date_prefix, &hms));
+                let line = format!("- [x] {} {}", date_prefix, detail);
+                review_by_line.push((line.clone(), call_review_entry(call_type, &name, &date_prefix, &hms)));
+                matched_lines.push(line);
             }
 
             if matched_lines.is_empty() {
@@ -4071,6 +4072,11 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
             if new_lines.is_empty() {
                 return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": true, "imported": 0, "matched": matched_lines.len(), "scanned": rows.len(), "message": "No new call log lines (all duplicates)" })));
             }
+            let review_entries: Vec<logyaml::ReviewEntry> = review_by_line
+                .into_iter()
+                .filter(|(line, _)| new_lines.iter().any(|fresh| fresh == line))
+                .map(|(_, entry)| entry)
+                .collect();
             let yaml_path = dir.join("log.yaml");
             let existing_yaml = std::fs::read_to_string(&yaml_path).unwrap_or_default();
             let yaml_outcome = match logyaml::append_entries(&existing_yaml, &review_entries) {

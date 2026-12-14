@@ -99,7 +99,14 @@ export async function appendReviews(id, entries) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ entries })
   })
-  if (!r.ok) throw new Error('HTTP ' + r.status)
+  if (!r.ok) {
+    let body = null
+    try { body = await r.json() } catch { body = null }
+    const err = new Error(body?.error || ('HTTP ' + r.status))
+    err.status = r.status
+    err.payload = body
+    throw err
+  }
   return r.json()
 }
 

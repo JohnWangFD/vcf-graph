@@ -422,6 +422,7 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
 
   const saveYamlHandler = async (force = false) => {
     if (!attachmentOwnerId) return
+    if (yamlConflict && !force) return
     setYamlSaving(true)
     setYamlError('')
     try {
@@ -435,8 +436,7 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
       const payload = e.payload || {}
       if (e.status === 409) {
         setYamlConflict(true)
-        setYamlMtime(payload.mtime || yamlMtime)
-        setYamlError('log.yaml changed on disk')
+        setYamlError('log.yaml changed on disk — choose Reload or Overwrite')
       } else {
         setYamlError(`${payload.path ? payload.path + ': ' : ''}${payload.error || e.message || 'Failed to save'}`)
       }
@@ -908,7 +908,7 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
                 {logTab === 'md' && logError && <div className="photo-error" style={{ margin: '0 16px 12px' }}>{logError}</div>}
                 <div className="log-modal-actions">
                   {logTab === 'yaml'
-                    ? <button className="btn sm primary" onClick={() => saveYamlHandler(false)} disabled={yamlSaving}>{yamlSaving ? 'Saving…' : 'Save log.yaml'}</button>
+                    ? <button className="btn sm primary" onClick={() => saveYamlHandler(false)} disabled={yamlSaving || yamlConflict}>{yamlSaving ? 'Saving…' : 'Save log.yaml'}</button>
                     : <button className="btn sm primary" onClick={saveLogHandler} disabled={logSaving}>{logSaving ? 'Saving…' : 'Save log'}</button>}
                   <button className="btn sm" onClick={() => { if (!logSaving && !yamlSaving) { setLogOpen(false); setLogError(''); setYamlError('') } }} disabled={logSaving || yamlSaving}>Cancel</button>
                 </div>

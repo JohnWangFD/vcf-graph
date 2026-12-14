@@ -230,7 +230,7 @@ pub struct AppendOutcome {
 
 pub fn new_entry(time: String, task: String, kind: &str) -> ReviewEntry {
     ReviewEntry {
-        id: Some(entry_id(&time)),
+        id: Some(entry_id(&time, &task, kind)),
         time,
         task,
         kind: kind.to_string(),
@@ -238,16 +238,22 @@ pub fn new_entry(time: String, task: String, kind: &str) -> ReviewEntry {
     }
 }
 
-fn entry_id(time: &str) -> String {
+/// Stable id derived from the entry content, so replaying the same append
+/// (a retry or a repeated call-log import) dedupes instead of duplicating.
+/// Two genuinely different calls differ by their second-resolution time.
+fn entry_id(time: &str, task: &str, kind: &str) -> String {
     let digits: String = time.chars().filter(|c| c.is_ascii_digit()).collect();
     let stamp = if digits.len() >= 14 {
         format!("{}-{}", &digits[0..8], &digits[8..14])
     } else {
         digits
     };
-    let uuid = crate::generate_uuid_v4().replace('-', "");
-    let short = uuid.get(0..8).unwrap_or("00000000");
-    format!("{}-{}", stamp, short)
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in time.bytes().chain([0u8]).chain(kind.bytes()).chain([0u8]).chain(task.bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{}-{:08x}", stamp, hash as u32)
 }
 
 fn quote(s: &str) -> String {
@@ -268,30 +274,83 @@ fn quote(s: &str) -> String {
     out
 }
 
-fn entry_block(entry: &ReviewEntry, indent: usize) -> String {
+fn entry_block(entry: &ReviewEntry, indent: usize, eol: &str) -> String {
     let pad = " ".repeat(indent);
     let field = " ".repeat(indent + 2);
-    let mut out = format!("{}- time: {}\n", pad, quote(&entry.time));
-    out.push_str(&format!("{}task: {}\n", field, quote(&entry.task)));
-    out.push_str(&format!("{}kind: {}\n", field, quote(&entry.kind)));
+    let mut out = format!("{}- time: {}{}", pad, quote(&entry.time), eol);
+    out.push_str(&format!("{}task: {}{}", field, quote(&entry.task), eol));
+    out.push_str(&format!("{}kind: {}{}", field, quote(&entry.kind), eol));
     if let Some(id) = &entry.id {
-        out.push_str(&format!("{}id: {}\n", field, quote(id)));
+        out.push_str(&format!("{}id: {}{}", field, quote(id), eol));
     }
     if !entry.feedback.is_empty() {
-        out.push_str(&format!("{}feedback:\n", field));
+        out.push_str(&format!("{}feedback:{}", field, eol));
         for item in &entry.feedback {
-            out.push_str(&format!("{}- {}\n", " ".repeat(indent + 4), quote(item)));
+            out.push_str(&format!("{}- {}{}", " ".repeat(indent + 4), quote(item), eol));
         }
     }
     out
 }
 
-fn is_reviews_header(line: &str) -> bool {
-    let Some(rest) = line.strip_prefix("reviews") else { return false };
+/// Splits `content` into (text without terminator, terminator) pairs so
+/// untouched lines can be copied back byte-for-byte, CRLF included.
+fn split_keep(content: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut rest = content;
+    while !rest.is_empty() {
+        match rest.find('\n') {
+            Some(index) => {
+                let mut line = &rest[..index];
+                let mut end = "\n";
+                if let Some(stripped) = line.strip_suffix('\r') {
+                    line = stripped;
+                    end = "\r\n";
+                }
+                out.push((line.to_string(), end.to_string()));
+                rest = &rest[index + 1..];
+            }
+            None => {
+                out.push((rest.to_string(), String::new()));
+                rest = "";
+            }
+        }
+    }
+    out
+}
+
+fn push_line(out: &mut String, text: &str, terminator: &str) {
+    out.push_str(text);
+    out.push_str(terminator);
+}
+
+fn push_entries(out: &mut String, entries: &[&ReviewEntry], indent: usize, eol: &str) {
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(eol);
+    }
+    for entry in entries {
+        out.push_str(&entry_block(entry, indent, eol));
+    }
+}
+
+/// Returns `Some(trailing comment)` when `line` is the block-style `reviews:`
+/// header (`reviews:`, `reviews: null`, `reviews: ~`, optionally commented).
+fn reviews_header_comment(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("reviews")?;
     let rest = rest.trim_start();
-    let Some(rest) = rest.strip_prefix(':') else { return false };
+    let rest = rest.strip_prefix(':')?;
     let rest = rest.trim();
-    rest.is_empty() || rest == "null" || rest == "~" || rest.starts_with('#')
+    let value = rest.split('#').next().unwrap_or("").trim();
+    let is_header = value.is_empty()
+        || value.eq_ignore_ascii_case("null")
+        || value == "~";
+    if !is_header {
+        return None;
+    }
+    Some(rest.find('#').map(|index| rest[index..].to_string()).unwrap_or_default())
+}
+
+fn is_reviews_header(line: &str) -> bool {
+    reviews_header_comment(line).is_some()
 }
 
 fn is_properties_header(line: &str) -> bool {
@@ -340,18 +399,26 @@ pub fn append_entries(content: &str, entries: &[ReviewEntry]) -> Result<AppendOu
         });
     }
 
-    let lines: Vec<String> = content.lines().map(|line| line.to_string()).collect();
-    let header = lines.iter().position(|line| is_reviews_header(line));
+    let lines = split_keep(content);
+    let eol = lines
+        .iter()
+        .map(|(_, terminator)| terminator.as_str())
+        .find(|terminator| !terminator.is_empty())
+        .unwrap_or("\n")
+        .to_string();
+    let texts: Vec<&str> = lines.iter().map(|(text, _)| text.as_str()).collect();
+    let header = texts.iter().position(|line| is_reviews_header(line));
     let mut result = String::with_capacity(content.len() + 256);
 
     match header {
         Some(index) => {
+            let comment = reviews_header_comment(texts[index]).unwrap_or_default();
             let mut end = index + 1;
             let mut indent = 2usize;
             let mut found_item = false;
             let mut cursor = index + 1;
             while cursor < lines.len() {
-                let line = &lines[cursor];
+                let line = texts[cursor];
                 let trimmed = line.trim();
                 if trimmed.is_empty() || trimmed.starts_with('#') {
                     cursor += 1;
@@ -379,52 +446,51 @@ pub fn append_entries(content: &str, entries: &[ReviewEntry]) -> Result<AppendOu
                 }
                 break;
             }
-            for (i, line) in lines.iter().enumerate() {
-                if i == end {
-                    for entry in &pending {
-                        result.push_str(&entry_block(entry, indent));
+            for (i, (text, terminator)) in lines.iter().enumerate() {
+                if i == index {
+                    result.push_str("reviews:");
+                    if !comment.is_empty() {
+                        result.push(' ');
+                        result.push_str(&comment);
                     }
+                    result.push_str(&eol);
+                } else {
+                    push_line(&mut result, text, terminator);
                 }
-                result.push_str(line);
-                result.push('\n');
+                if i + 1 == end && end < lines.len() {
+                    push_entries(&mut result, &pending, indent, &eol);
+                }
             }
             if end >= lines.len() {
-                for entry in &pending {
-                    result.push_str(&entry_block(entry, indent));
-                }
+                push_entries(&mut result, &pending, indent, &eol);
             }
         }
         None => {
-            let insert_at = lines.iter().position(|line| is_properties_header(line));
+            let insert_at = texts.iter().position(|line| is_properties_header(line));
             match insert_at {
                 Some(index) => {
-                    for (i, line) in lines.iter().enumerate() {
-                        if i == index && result.is_empty() {
-                            result.push_str("reviews:\n");
-                            for entry in &pending {
-                                result.push_str(&entry_block(entry, 2));
-                            }
+                    for (i, (text, terminator)) in lines.iter().enumerate() {
+                        if i == index {
+                            result.push_str("reviews:");
+                            result.push_str(&eol);
+                            push_entries(&mut result, &pending, 2, &eol);
                         }
-                        result.push_str(line);
-                        result.push('\n');
+                        push_line(&mut result, text, terminator);
                     }
                 }
                 None => {
                     if content.is_empty() {
-                        result.push_str("version: 1\nreviews:\n");
-                        for entry in &pending {
-                            result.push_str(&entry_block(entry, 2));
-                        }
+                        result.push_str("version: 1");
+                        result.push_str(&eol);
                     } else {
                         result.push_str(content);
                         if !content.ends_with('\n') {
-                            result.push('\n');
-                        }
-                        result.push_str("reviews:\n");
-                        for entry in &pending {
-                            result.push_str(&entry_block(entry, 2));
+                            result.push_str(&eol);
                         }
                     }
+                    result.push_str("reviews:");
+                    result.push_str(&eol);
+                    push_entries(&mut result, &pending, 2, &eol);
                 }
             }
         }
@@ -628,10 +694,42 @@ mod tests {
     }
 
     #[test]
-    fn same_minute_calls_have_distinct_ids() {
+    fn entry_ids_are_deterministic_per_content() {
         let a = new_entry("2026-12-14 10:30:00".into(), "INCOMING John".into(), "call");
         let b = new_entry("2026-12-14 10:30:00".into(), "INCOMING John".into(), "call");
-        assert_ne!(a.id, b.id);
+        assert_eq!(a.id, b.id);
+        let c = new_entry("2026-12-14 10:30:01".into(), "INCOMING John".into(), "call");
+        assert_ne!(a.id, c.id);
+    }
+
+    #[test]
+    fn appends_after_null_reviews_header() {
+        for src in ["version: 1\nreviews: null\n", "version: 1\nreviews: ~  # none\n"] {
+            let out = append_entries(src, &[new_entry("2026-12-14 10:30:00".into(), "x".into(), "note")]).unwrap();
+            assert_eq!(out.added, 1, "src {src}");
+            assert!(!out.content.contains("null"));
+            assert!(!out.content.contains("reviews: ~"));
+            assert_eq!(validate(&out.content).unwrap().reviews.len(), 1, "src {src}");
+        }
+    }
+
+    #[test]
+    fn appends_when_properties_come_first() {
+        let src = "version: 1\nproperties:\n  - name: a\n    value: b\n";
+        let out = append_entries(src, &[new_entry("2026-12-14 10:30:00".into(), "x".into(), "note")]).unwrap();
+        assert_eq!(out.added, 1);
+        let p = validate(&out.content).unwrap();
+        assert_eq!(p.reviews.len(), 1);
+        assert_eq!(p.properties.len(), 1);
+    }
+
+    #[test]
+    fn append_preserves_crlf() {
+        let src = "version: 1\r\nreviews:\r\n";
+        let out = append_entries(src, &[new_entry("2026-12-14 10:30:00".into(), "x".into(), "note")]).unwrap();
+        assert!(out.content.contains("\r\n"));
+        assert!(!out.content.replace("\r\n", "").contains('\n'));
+        assert_eq!(validate(&out.content).unwrap().reviews.len(), 1);
     }
 
     #[test]
