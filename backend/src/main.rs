@@ -1577,6 +1577,35 @@ fn attachment_log_info(vault_root: &Path, uid: &str) -> (PathBuf, serde_json::Va
     (dir.join("log.md"), log)
 }
 
+fn file_mtime_secs(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn mtime_matches(current: u64, expected: Option<u64>) -> bool {
+    match expected {
+        None => true,
+        Some(want) => want == current,
+    }
+}
+
+fn log_now() -> String {
+    let out = std::process::Command::new("date").arg("+%Y-%m-%d %H:%M:%S").output();
+    if let Ok(o) = out {
+        if o.status.success() {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    chrono_now()
+}
+
 fn attachment_log_yaml_info(vault_root: &Path, uid: &str) -> serde_json::Value {
     let dir = person_attachments_dir(vault_root, uid);
     let path = dir.join("log.yaml");
@@ -4150,6 +4179,77 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
             return Ok(json_response(StatusCode::OK, &updated));
         }
 
+        // GET/PUT /api/contacts/:id/log-yaml and POST /api/contacts/:id/reviews
+        if rest.ends_with("/log-yaml") && rest.len() > "/log-yaml".len() {
+            let id = urldecode(rest[..rest.len() - "/log-yaml".len()].trim_end_matches('/'));
+            let Some((root, contact_uid)) = resolve_attachment_owner(&state, &id) else { return Ok(not_found()); };
+            let dir = person_attachments_dir(&root, &contact_uid);
+            let path = dir.join("log.yaml");
+            if method == Method::GET {
+                let content = std::fs::read_to_string(&path).unwrap_or_default();
+                return Ok(json_response(StatusCode::OK, &serde_json::json!({
+                    "exists": path.is_file(),
+                    "content": content,
+                    "mtime": file_mtime_secs(&path),
+                })));
+            }
+            if method == Method::PUT {
+                #[derive(Deserialize)]
+                struct YamlBody { content: String, mtime: Option<u64> }
+                let body_bytes = hyper::body::to_bytes(req.into_body()).await.unwrap_or_default();
+                let body: YamlBody = match serde_json::from_slice(&body_bytes) {
+                    Ok(b) => b,
+                    Err(_) => return Ok(text_response(StatusCode::BAD_REQUEST, "bad json")),
+                };
+                let parsed = match logyaml::validate(&body.content) {
+                    Ok(p) => p,
+                    Err(e) => return Ok(json_response(StatusCode::BAD_REQUEST, &serde_json::json!({ "ok": false, "error": e.error, "path": e.path }))),
+                };
+                let current = file_mtime_secs(&path);
+                if !mtime_matches(current, body.mtime) {
+                    return Ok(json_response(StatusCode::CONFLICT, &serde_json::json!({ "ok": false, "error": "file changed", "mtime": current })));
+                }
+                if let Err(e) = logyaml::write_log_yaml(&path, &body.content) {
+                    return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("write error: {}", e)));
+                }
+                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": true, "warnings": parsed.warnings })));
+            }
+        }
+
+        if method == Method::POST && rest.ends_with("/reviews") && rest.len() > "/reviews".len() {
+            let id = urldecode(rest[..rest.len() - "/reviews".len()].trim_end_matches('/'));
+            let Some((root, contact_uid)) = resolve_attachment_owner(&state, &id) else { return Ok(not_found()); };
+            let dir = person_attachments_dir(&root, &contact_uid);
+            let path = dir.join("log.yaml");
+            #[derive(Deserialize)]
+            struct ReviewIn { time: Option<String>, task: String, kind: Option<String> }
+            #[derive(Deserialize)]
+            struct ReviewsBody { entries: Vec<ReviewIn> }
+            let body_bytes = hyper::body::to_bytes(req.into_body()).await.unwrap_or_default();
+            let body: ReviewsBody = match serde_json::from_slice(&body_bytes) {
+                Ok(b) => b,
+                Err(_) => return Ok(text_response(StatusCode::BAD_REQUEST, "bad json")),
+            };
+            let existing = std::fs::read_to_string(&path).unwrap_or_default();
+            let entries: Vec<logyaml::ReviewEntry> = body.entries.iter().map(|e| {
+                let time = e.time.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(log_now);
+                let kind = e.kind.clone().unwrap_or_else(|| "manual".to_string());
+                logyaml::new_entry(time, e.task.clone(), &kind)
+            }).collect();
+            let outcome = match logyaml::append_entries(&existing, &entries) {
+                Ok(o) => o,
+                Err(e) => return Ok(json_response(StatusCode::BAD_REQUEST, &serde_json::json!({ "ok": false, "error": e.error, "path": e.path }))),
+            };
+            if outcome.added > 0 {
+                if let Err(e) = logyaml::write_log_yaml(&path, &outcome.content) {
+                    return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("write error: {}", e)));
+                }
+            }
+            return Ok(json_response(StatusCode::OK, &serde_json::json!({
+                "ok": true, "added": outcome.added, "skipped": outcome.skipped, "content": outcome.content,
+            })));
+        }
+
         // GET/PUT /api/contacts/:id/log
         if rest.ends_with("/log") && rest.len() > "/log".len() {
             let id = urldecode(rest[..rest.len() - "/log".len()].trim_end_matches('/'));
@@ -4970,6 +5070,13 @@ mod attachment_tests {
         let files = v["files"].as_array().unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0]["name"], "a.png");
+    }
+
+    #[test]
+    fn mtime_guard() {
+        assert!(mtime_matches(10, None));
+        assert!(mtime_matches(10, Some(10)));
+        assert!(!mtime_matches(10, Some(9)));
     }
 
     #[test]

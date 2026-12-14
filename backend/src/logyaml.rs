@@ -461,6 +461,22 @@ pub fn preview(content: &str) -> String {
     }
 }
 
+pub fn write_log_yaml(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if path.is_file() {
+        let backup = path.with_extension("yaml.bak");
+        std::fs::copy(path, backup)?;
+    }
+    let tmp = path.with_extension("yaml.tmp");
+    std::fs::write(&tmp, content.as_bytes())?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -635,5 +651,18 @@ mod tests {
     #[test]
     fn invalid_source_is_rejected() {
         assert!(append_entries("reviews: [\n", &[]).is_err());
+    }
+
+    #[test]
+    fn write_keeps_one_backup() {
+        let dir = std::env::temp_dir().join(format!("logyaml-write-{}", crate::generate_uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("log.yaml");
+        write_log_yaml(&path, "reviews:\n").unwrap();
+        write_log_yaml(&path, "reviews:\n  - time: t\n    task: x\n").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("log.yaml.bak")).unwrap(), "reviews:\n");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("task: x"));
+        assert!(!path.with_extension("yaml.tmp").exists());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
