@@ -19,8 +19,7 @@ nodes, categories are nodes, and a person is linked to their leaf category.
 
 ## Structured reviews (`log.yaml`)
 
-Each contact's `attachments/<uid>/` can hold a `log.yaml` next to the markdown
-`log.md`:
+Each contact's `attachments/<uid>/` can hold a `log.yaml`:
 
 ```yaml
 version: 1
@@ -34,12 +33,15 @@ properties:
     value: ""
 ```
 
-The detail panel edits it as text (the `Edit log` dialog, `log.yaml` tab). The
-app appends entries (imported calls, note lines moved to the log) by splicing
-them into your file without reformatting it, so comments and layout survive.
+The detail panel edits it as text via the `Edit log` dialog. The app appends
+entries (imported calls, note lines moved to the log) by splicing them into
+your file without reformatting it, so comments and layout survive.
 Invalid YAML is rejected on save with the failing path, and the previous version
 is kept as `log.yaml.bak`. Saving a stale editor gets a `409` and offers
 Reload / Overwrite instead of silently replacing someone else's edit.
+
+A legacy `log.md` is no longer used: it is left untouched on disk and shown
+like any other attachment file.
 
 ## Layout
 

@@ -1544,39 +1544,6 @@ fn attachment_content_type(name: &str) -> &'static str {
     }
 }
 
-fn attachment_log_info(vault_root: &Path, uid: &str) -> (PathBuf, serde_json::Value) {
-    let dir = person_attachments_dir(vault_root, uid);
-    let log_path = dir.join("log.md");
-    let legacy_note_path = dir.join("note.md");
-    let (path, name) = if log_path.is_file() {
-        (log_path, "log.md")
-    } else if legacy_note_path.is_file() {
-        (legacy_note_path, "note.md") // fallback read
-    } else {
-        (dir.join("log.md"), "log.md")
-    };
-    let log = if path.is_file() {
-        let content = std::fs::read_to_string(&path).unwrap_or_default();
-        let preview = {
-            let mut it = content.chars();
-            let s: String = it.by_ref().take(400).collect();
-            let s = s.trim_end().to_string();
-            if it.next().is_some() { format!("{}…", s) } else { s }
-        };
-        let meta = std::fs::metadata(&path).ok();
-        serde_json::json!({
-            "exists": true,
-            "name": name,
-            "size": meta.as_ref().map(|m| m.len()).unwrap_or(0),
-            "mtime": meta.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0),
-            "preview": preview,
-        })
-    } else {
-        serde_json::json!({ "exists": false, "name": "log.md", "size": 0, "mtime": 0, "preview": "" })
-    };
-    (dir.join("log.md"), log)
-}
-
 fn file_mtime_secs(path: &Path) -> u64 {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
@@ -1624,14 +1591,13 @@ fn attachment_log_yaml_info(vault_root: &Path, uid: &str) -> serde_json::Value {
 
 fn attachment_list_for(vault_root: &Path, uid: &str) -> serde_json::Value {
     let dir = person_attachments_dir(vault_root, uid);
-    let (_log_write_path, log) = attachment_log_info(vault_root, uid);
 
     let mut files: Vec<serde_json::Value> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.filter_map(|e| e.ok()) {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name == "log.md" || name == "note.md" || name == "log.yaml" || name == "log.yaml.bak" { continue; }
+            if name == "log.yaml" || name == "log.yaml.bak" || name == "log.yaml.tmp" { continue; }
             if name.starts_with('.') { continue; }
             let Ok(ft) = entry.file_type() else { continue };
             if !ft.is_file() { continue; }
@@ -1654,7 +1620,6 @@ fn attachment_list_for(vault_root: &Path, uid: &str) -> serde_json::Value {
     serde_json::json!({
         "uid": uid,
         "dir": rel_dir.to_string_lossy(),
-        "log": log,
         "log_yaml": attachment_log_yaml_info(vault_root, uid),
         "files": files,
     })
@@ -2976,6 +2941,26 @@ fn phone_matches(contact_phones: &[Phone], row_number: &str) -> bool {
     false
 }
 
+fn call_entries_for_rows(
+    rows: &[std::collections::HashMap<String, String>],
+    phones: &[Phone],
+    now_ms: i64,
+) -> Vec<logyaml::ReviewEntry> {
+    let week_ago_ms = now_ms - 7 * 24 * 60 * 60 * 1000;
+    let mut out = Vec::new();
+    for row in rows {
+        let number = row.get("number").cloned().unwrap_or_default();
+        if !phone_matches(phones, &number) { continue; }
+        let date_ms = row.get("date").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+        if date_ms < week_ago_ms || date_ms > now_ms + 5 * 60 * 1000 { continue; }
+        let (date_prefix, hms) = format_call_timestamp(date_ms);
+        let call_type = row.get("type").map(|v| call_type_name(v)).unwrap_or("UNKNOWN");
+        let name = row.get("name").cloned().unwrap_or_default();
+        out.push(call_review_entry(call_type, &name, &date_prefix, &hms));
+    }
+    out
+}
+
 fn parse_call_log_rows(text: &str) -> Vec<std::collections::HashMap<String, String>> {
     let mut out = Vec::new();
     for line in text.lines() {
@@ -3837,7 +3822,7 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
         return Ok(json_response(StatusCode::OK, &body));
     }
 
-    // ---- Attachments / log (convention: <root>/attachments/<uid>/log.md, fallback read note.md) ----
+    // ---- Attachments (convention: <root>/attachments/<uid>/; log.yaml is the structured review log) ----
     if path.starts_with("/api/contacts/") {
         let rest = &path["/api/contacts/".len()..];
         // POST /api/contacts/:id/move  { "dir": "/abs/path" }
@@ -4032,28 +4017,11 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
             }
 
             let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
-            let week_ago_ms = now_ms - 7_i64 * 24 * 60 * 60 * 1000;
             let rows = parse_call_log_rows(&stdout);
 
-            let mut matched_lines: Vec<String> = Vec::new();
-            let mut review_by_line: Vec<(String, logyaml::ReviewEntry)> = Vec::new();
-            for row in &rows {
-                let number = row.get("number").cloned().unwrap_or_default();
-                if !phone_matches(&contact.phones, &number) { continue; }
-                let date_ms = row.get("date").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
-                if date_ms < week_ago_ms || date_ms > now_ms + 5 * 60 * 1000 { continue; }
-                let (date_prefix, hms) = format_call_timestamp(date_ms);
-                let call_type = row.get("type").map(|v| call_type_name(v)).unwrap_or("UNKNOWN");
-                let duration = row.get("duration").cloned().unwrap_or_else(|| "0".to_string());
-                let name = row.get("name").cloned().unwrap_or_default();
-                let mut detail = format!("call_log type={} number={} duration={}s time={}", call_type, number, duration, hms);
-                if !name.is_empty() && name != "NULL" { detail.push_str(&format!(" name={}", name)); }
-                let line = format!("- [x] {} {}", date_prefix, detail);
-                review_by_line.push((line.clone(), call_review_entry(call_type, &name, &date_prefix, &hms)));
-                matched_lines.push(line);
-            }
-
-            if matched_lines.is_empty() {
+            let entries = call_entries_for_rows(&rows, &contact.phones, now_ms);
+            let matched_count = entries.len();
+            if entries.is_empty() {
                 return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": true, "imported": 0, "matched": 0, "scanned": rows.len(), "message": "No matching calls in last 7 days" })));
             }
 
@@ -4061,53 +4029,25 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
             if let Err(e) = std::fs::create_dir_all(&dir) {
                 return Ok(json_response(StatusCode::INTERNAL_SERVER_ERROR, &serde_json::json!({ "ok": false, "error": format!("folder error: {}", e) })));
             }
-            let log_path = dir.join("log.md");
-            let legacy = dir.join("note.md");
-            let read_path = if log_path.exists() { log_path.clone() } else if legacy.exists() { legacy.clone() } else { log_path.clone() };
-            let existing = std::fs::read_to_string(&read_path).unwrap_or_default();
-            let mut new_lines: Vec<String> = Vec::new();
-            for line in &matched_lines {
-                if !existing.contains(line) { new_lines.push(line.clone()); }
-            }
-            if new_lines.is_empty() {
-                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": true, "imported": 0, "matched": matched_lines.len(), "scanned": rows.len(), "message": "No new call log lines (all duplicates)" })));
-            }
-            let review_entries: Vec<logyaml::ReviewEntry> = review_by_line
-                .into_iter()
-                .filter(|(line, _)| new_lines.iter().any(|fresh| fresh == line))
-                .map(|(_, entry)| entry)
-                .collect();
             let yaml_path = dir.join("log.yaml");
             let existing_yaml = std::fs::read_to_string(&yaml_path).unwrap_or_default();
-            let yaml_outcome = match logyaml::append_entries(&existing_yaml, &review_entries) {
+            let outcome = match logyaml::append_entries(&existing_yaml, &entries) {
                 Ok(o) => o,
                 Err(e) => return Ok(json_response(StatusCode::INTERNAL_SERVER_ERROR, &serde_json::json!({ "ok": false, "error": format!("log.yaml: {}", e.error) }))),
             };
-            if yaml_outcome.added > 0 {
-                if let Err(e) = logyaml::write_log_yaml(&yaml_path, &yaml_outcome.content) {
-                    return Ok(json_response(StatusCode::INTERNAL_SERVER_ERROR, &serde_json::json!({ "ok": false, "error": format!("log.yaml write error: {}", e) })));
-                }
+            if outcome.added == 0 {
+                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": true, "imported": 0, "matched": matched_count, "scanned": rows.len(), "message": "No new calls (all duplicates)" })));
             }
-            let mut out = existing;
-            if !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
-            out.push_str(&new_lines.join("\n"));
-            out.push('\n');
-            let tmp = log_path.with_extension("md.tmp");
-            if let Err(e) = std::fs::write(&tmp, out.as_bytes()) {
-                return Ok(json_response(StatusCode::INTERNAL_SERVER_ERROR, &serde_json::json!({ "ok": false, "error": format!("write error: {}", e) })));
-            }
-            if let Err(e) = std::fs::rename(&tmp, &log_path) {
-                let _ = std::fs::remove_file(&tmp);
-                return Ok(json_response(StatusCode::INTERNAL_SERVER_ERROR, &serde_json::json!({ "ok": false, "error": format!("write error: {}", e) })));
+            if let Err(e) = logyaml::write_log_yaml(&yaml_path, &outcome.content) {
+                return Ok(json_response(StatusCode::INTERNAL_SERVER_ERROR, &serde_json::json!({ "ok": false, "error": format!("log.yaml write error: {}", e) })));
             }
 
             return Ok(json_response(StatusCode::OK, &serde_json::json!({
                 "ok": true,
-                "imported": new_lines.len(),
-                "reviews_added": yaml_outcome.added,
-                "matched": matched_lines.len(),
+                "imported": outcome.added,
+                "matched": matched_count,
                 "scanned": rows.len(),
-                "message": format!("Imported {} call log line(s)", new_lines.len())
+                "message": format!("Imported {} call log review(s)", outcome.added)
             })));
         }
 
@@ -4280,40 +4220,6 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
             return Ok(json_response(StatusCode::OK, &serde_json::json!({
                 "ok": true, "added": outcome.added, "skipped": outcome.skipped, "content": outcome.content,
             })));
-        }
-
-        // GET/PUT /api/contacts/:id/log
-        if rest.ends_with("/log") && rest.len() > "/log".len() {
-            let id = urldecode(rest[..rest.len() - "/log".len()].trim_end_matches('/'));
-            let Some((root, contact_uid)) = resolve_attachment_owner(&state, &id) else { return Ok(not_found()); };
-            let dir = person_attachments_dir(&root, &contact_uid);
-            let log_path = dir.join("log.md");
-            let legacy_note_path = dir.join("note.md");
-            if method == Method::GET {
-                let read_path = if log_path.is_file() { &log_path } else { &legacy_note_path };
-                if read_path.is_file() {
-                    let content = std::fs::read_to_string(read_path).unwrap_or_default();
-                    return Ok(json_response(StatusCode::OK, &serde_json::json!({ "exists": true, "content": content })));
-                }
-                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "exists": false, "content": "" })));
-            }
-            if method == Method::PUT {
-                let body_bytes = hyper::body::to_bytes(req.into_body()).await.unwrap_or_default();
-                #[derive(Deserialize)]
-                struct LogBody { content: String }
-                let body: LogBody = match serde_json::from_slice(&body_bytes) {
-                    Ok(b) => b,
-                    Err(_) => return Ok(text_response(StatusCode::BAD_REQUEST, "bad json")),
-                };
-                if let Err(e) = std::fs::create_dir_all(&dir) {
-                    return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("write error: {}", e)));
-                }
-                if let Err(e) = std::fs::write(&log_path, body.content.as_bytes()) {
-                    return Ok(text_response(StatusCode::INTERNAL_SERVER_ERROR, &format!("write error: {}", e)));
-                }
-                let size = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
-                return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": true, "size": size })));
-            }
         }
 
         // /api/contacts/:id/attachments...
@@ -5066,20 +4972,18 @@ mod attachment_tests {
         let uid = "u1";
         let dir = person_attachments_dir(&root, uid);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("note.md"), "# hi").unwrap(); // legacy fallback
+        std::fs::write(dir.join("note.md"), "# hi").unwrap();
         std::fs::write(dir.join("b.pdf"), "pdf").unwrap();
         std::fs::write(dir.join("a.png"), "png").unwrap();
         std::fs::create_dir_all(dir.join("nested")).unwrap();
         std::fs::write(dir.join(".hidden"), "x").unwrap();
 
         let v = attachment_list_for(&root, uid);
-        assert_eq!(v["log"]["exists"], true);
-        assert_eq!(v["log"]["name"], "note.md");
-        assert!(v.get("note").is_none());
+        assert!(v.get("log").is_none());
+        assert!(v.get("log_yaml").is_some());
         let files = v["files"].as_array().unwrap();
-        assert_eq!(files.len(), 2);
-        assert_eq!(files[0]["name"], "a.png");
-        assert_eq!(files[1]["name"], "b.pdf");
+        let names: Vec<&str> = files.iter().map(|f| f["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["a.png", "b.pdf", "note.md"]);
     }
 
     #[test]
@@ -5253,6 +5157,35 @@ mod uid_change_tests {
 #[cfg(test)]
 mod call_recording_tests {
     use super::*;
+
+    fn row(number: &str, date: &str, rtype: &str, name: &str) -> std::collections::HashMap<String, String> {
+        let mut m = std::collections::HashMap::new();
+        m.insert("number".to_string(), number.to_string());
+        m.insert("date".to_string(), date.to_string());
+        m.insert("type".to_string(), rtype.to_string());
+        m.insert("name".to_string(), name.to_string());
+        m
+    }
+
+    #[test]
+    fn call_entries_for_rows_filters_by_phone_and_window() {
+        let now = 1797223200000_i64;
+        let phones = vec![Phone { r#type: "mobile".to_string(), value: "+15550001111".to_string() }];
+        let old = format!("{}", now - 8 * 24 * 60 * 60 * 1000);
+        let rows = vec![
+            row("+15550001111", &format!("{}", now - 60000), "1", "John"),
+            row("+15550001111", &format!("{}", now - 60000), "1", "John"),
+            row("0000000000", &format!("{}", now - 60000), "3", "Nobody"),
+            row("+15550001111", &old, "1", "Old"),
+        ];
+        let entries = call_entries_for_rows(&rows, &phones, now);
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|e| e.task == "INCOMING John"));
+        let mut once = logyaml::append_entries("", &entries).unwrap();
+        assert_eq!(once.added, 2);
+        let outcome = logyaml::append_entries(&once.content, &entries).unwrap();
+        assert_eq!((outcome.added, outcome.skipped), (0, 2));
+    }
 
     #[test]
     fn call_row_becomes_review_entry() {

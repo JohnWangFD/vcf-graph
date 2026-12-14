@@ -62,12 +62,6 @@ export async function fetchAttachments(id) {
   return r.json()
 }
 
-export async function fetchLog(id) {
-  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/log`)
-  if (!r.ok) throw new Error('HTTP ' + r.status)
-  return r.json()
-}
-
 export async function fetchLogYaml(id) {
   const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/log-yaml`)
   if (!r.ok) throw new Error('HTTP ' + r.status)
@@ -107,16 +101,6 @@ export async function appendReviews(id, entries) {
     err.payload = body
     throw err
   }
-  return r.json()
-}
-
-export async function saveLog(id, content) {
-  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/log`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ content })
-  })
-  if (!r.ok) throw new Error('HTTP ' + r.status)
   return r.json()
 }
 
