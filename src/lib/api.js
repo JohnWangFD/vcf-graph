@@ -110,6 +110,20 @@ export async function openAttachmentFolder(id) {
   return r.json()
 }
 
+export async function startRecording(id) {
+  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/recording/start`, { method: 'POST' })
+  const data = await r.json().catch(() => ({}))
+  if (!r.ok) throw new Error(data?.error || ('HTTP ' + r.status))
+  return data
+}
+
+export async function stopRecording(id) {
+  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/recording/stop`, { method: 'POST' })
+  const data = await r.json().catch(() => ({}))
+  if (!r.ok) throw new Error(data?.error || ('HTTP ' + r.status))
+  return data
+}
+
 export async function callPhone(phone, contactId = null) {
   const body = { phone }
   if (contactId) body.contactId = contactId

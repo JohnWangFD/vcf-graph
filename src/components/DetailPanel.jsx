@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import QRCode from 'react-qr-code'
-import { appendReviews, fetchAttachments, fetchContact, fetchFolders, fetchLogYaml, hideContactVcf, saveLogYaml, moveContact, openAttachmentFolder, attachmentUrl, smartCall, endCall, sendSms, pullScreenRecording, exportContactAndroid, exportCategoryAndroid, unhideContactVcf, fetchContactSource, saveContactSource, importCallLog } from '../lib/api.js'
+import { appendReviews, fetchAttachments, fetchContact, fetchFolders, fetchLogYaml, hideContactVcf, saveLogYaml, moveContact, openAttachmentFolder, attachmentUrl, smartCall, endCall, sendSms, pullScreenRecording, exportContactAndroid, exportCategoryAndroid, unhideContactVcf, fetchContactSource, saveContactSource, importCallLog, startRecording, stopRecording } from '../lib/api.js'
 import { parseMovedLogLine, splitTodoNote } from '../lib/todoNote.js'
 import { fileToSquareJpeg } from '../lib/image.js'
 import { contactToVcardQr } from '../lib/vcard.js'
@@ -121,6 +121,11 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
   const [exportMsg, setExportMsg] = useState(null)
   const [catExportBusy, setCatExportBusy] = useState(false)
   const [catExportMsg, setCatExportMsg] = useState(null)
+  const [recBusy, setRecBusy] = useState(false)
+  const [recOwnerId, setRecOwnerId] = useState('')
+  const [recError, setRecError] = useState('')
+  const [recStartedAt, setRecStartedAt] = useState(0)
+  const [recNow, setRecNow] = useState(0)
   const [callLogBusy, setCallLogBusy] = useState(false)
   const [callLogMsg, setCallLogMsg] = useState(null)
   const [sourceOpen, setSourceOpen] = useState(false)
@@ -155,6 +160,13 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
       setAttLoading(false)
     }
   }
+
+  useEffect(() => {
+    if (!recOwnerId) return
+    setRecNow(Date.now())
+    const t = setInterval(() => setRecNow(Date.now()), 1000)
+    return () => clearInterval(t)
+  }, [recOwnerId])
 
   useEffect(() => {
     if (!callSessionActive) setActiveCallKey('')
@@ -655,6 +667,31 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
     }
   }
 
+  const handleToggleRecording = async (ownerId) => {
+    if (!ownerId || recBusy) return
+    setRecBusy(true)
+    setRecError('')
+    try {
+      if (recOwnerId === ownerId) {
+        await stopRecording(ownerId)
+        setRecOwnerId('')
+        setRecStartedAt(0)
+        await loadAttachments(ownerId)
+      } else if (recOwnerId) {
+        throw new Error('Recording already in progress for another contact')
+      } else {
+        await startRecording(ownerId)
+        setRecOwnerId(ownerId)
+        setRecStartedAt(Date.now())
+        setRecNow(Date.now())
+      }
+    } catch (e) {
+      setRecError(e.message || 'Recording failed')
+    } finally {
+      setRecBusy(false)
+    }
+  }
+
   const handleCategoryExport = async () => {
     const categoryId = selected?.id
     if (!categoryId || catExportBusy) return
@@ -916,7 +953,27 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
           >
             {catExportBusy ? 'Pushing…' : 'Push'}
           </button>
+          {(() => {
+            const ownerId = selectedCategory?.categoryUuid || ''
+            const active = recOwnerId === ownerId
+            const secs = active && recStartedAt ? Math.max(0, Math.floor((recNow - recStartedAt) / 1000)) : 0
+            const mm = String(Math.floor(secs / 60)).padStart(2, '0')
+            const ss = String(secs % 60).padStart(2, '0')
+            return (
+              <button
+                className={'btn sm' + (active ? ' rec-active' : '')}
+                onClick={() => handleToggleRecording(ownerId)}
+                disabled={recBusy || !ownerId || (!!recOwnerId && !active)}
+                title={active ? 'Stop and save recording (mic + speaker, 2 tracks)' : (ownerId ? 'Record microphone + speaker (2 tracks, m4a)' : 'Category UUID required for recording')}
+              >
+                {recBusy && (active || (!recOwnerId && !active)) ? '…' : active ? `● Stop ${mm}:${ss}` : 'Rec'}
+              </button>
+            )
+          })()}
         </div>
+        {recError && selectedCategory?.categoryUuid && (
+          <div className="hint" style={{ color: '#b42318', margin: '0 12px 10px' }}>{recError}</div>
+        )}
         {catExportMsg && (
           <div className={`hint ${catExportMsg.ok ? '' : 'error'}`} style={{ margin: '0 12px 10px', whiteSpace: 'pre-wrap' }}>
             {catExportMsg.text}
@@ -1042,21 +1099,11 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
       <div className="uid-row">
         {!editing && draft.has_uid && draft.uid && (
           <button
-            className={'uid-box' + (uidShortCopied ? ' copied' : '')}
-            onClick={handleUidShortClick}
-            title={`${draft.uid}\nClick to copy first 8 characters`}
-          >
-            <span className="uid-text">{draft.uid.slice(0, 8)}</span>
-            <span className="uid-icon">{uidShortCopied ? '✓' : '⧉'}</span>
-          </button>
-        )}
-        {!editing && draft.has_uid && draft.uid && (
-          <button
             className={'uid-box' + (uidCopied ? ' copied' : '')}
             onClick={handleUidClick}
             title={`${draft.uid}\nClick to copy full UID`}
           >
-            <span className="uid-text">UID</span>
+            <span className="uid-text">{draft.uid.slice(0, 8)}</span>
             <span className="uid-icon">{uidCopied ? '✓' : '⧉'}</span>
           </button>
         )}
@@ -1089,7 +1136,27 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
             <button className="btn sm" onClick={handleExportAndroid} disabled={exportBusy || !(draft?.uid || draft?.id)} title="Convert to vCard 3.0, push to /sdcard/Download/, and open Contacts import">
               {exportBusy ? 'Exporting…' : 'Push'}
             </button>
+            {(() => {
+              const ownerId = draft?.uid || draft?.id || ''
+              const active = recOwnerId === ownerId
+              const secs = active && recStartedAt ? Math.max(0, Math.floor((recNow - recStartedAt) / 1000)) : 0
+              const mm = String(Math.floor(secs / 60)).padStart(2, '0')
+              const ss = String(secs % 60).padStart(2, '0')
+              return (
+                <button
+                  className={'btn sm' + (active ? ' rec-active' : '')}
+                  onClick={() => handleToggleRecording(ownerId)}
+                  disabled={recBusy || !ownerId || (!!recOwnerId && !active)}
+                  title={active ? 'Stop and save recording (mic + speaker, 2 tracks)' : 'Record microphone + speaker (2 tracks, m4a)'}
+                >
+                  {recBusy && (active || (!recOwnerId && !active)) ? '…' : active ? `● Stop ${mm}:${ss}` : 'Rec'}
+                </button>
+              )
+            })()}
           </div>
+        )}
+        {recError && !editing && (draft?.uid || draft?.id) && (
+          <div className="hint" style={{ color: '#b42318', marginTop: 6 }}>{recError}</div>
         )}
         {draft.file_path && editing && (
           <button

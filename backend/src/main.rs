@@ -1499,6 +1499,104 @@ fn safe_attachment_name(name: &str) -> Result<String, String> {
 
 /// Resolves an attachment path and ensures it stays inside the person's
 /// attachment directory. The file must exist for canonicalization; use
+#[derive(Debug)]
+struct RecordingSession {
+    owner_uid: String,
+    child: std::process::Child,
+    tmp_path: PathBuf,
+    final_path: PathBuf,
+    started_at: std::time::Instant,
+}
+
+static RECORDING: std::sync::Mutex<Option<RecordingSession>> = std::sync::Mutex::new(None);
+
+fn pactl_default_sink() -> Result<String, String> {
+    let out = std::process::Command::new("pactl").args(["get-default-sink"]).output()
+        .map_err(|e| format!("pactl not available: {}", e))?;
+    if !out.status.success() { return Err("failed to get default sink".to_string()); }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() { Err("default sink is empty".to_string()) } else { Ok(s) }
+}
+
+fn format_local_timestamp(secs: i64) -> String {
+    let out = std::process::Command::new("date")
+        .args(["+%Y%m%d-%H%M%S", &format!("-d@{}", secs)])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => format!("{}", secs),
+    }
+}
+
+fn chrono_like_timestamp() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    format_local_timestamp(now)
+}
+
+fn nix_sigint(child: &std::process::Child) -> Result<(), String> {
+    let pid = child.id().to_string();
+    let status = std::process::Command::new("kill").args(["-INT", &pid]).status()
+        .map_err(|e| format!("failed to signal ffmpeg: {}", e))?;
+    if status.success() { Ok(()) } else { Err(format!("kill -INT failed: {}", status)) }
+}
+
+fn start_audio_recording(dir: &Path, owner_uid: &str) -> Result<serde_json::Value, String> {
+    let mut guard = RECORDING.lock().map_err(|_| "recording lock poisoned".to_string())?;
+    if let Some(existing) = guard.as_ref() {
+        return Err(format!("recording already in progress ({})", existing.owner_uid));
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("folder error: {}", e))?;
+    let ts = chrono_like_timestamp();
+    let filename = format!("recording-{}.m4a", ts);
+    let final_path = dir.join(&filename);
+    let tmp_path = dir.join(format!(".{}.tmp.m4a", filename));
+    let sink = pactl_default_sink()?;
+    let monitor = format!("{}.monitor", sink);
+    // 2 tracks: 0=mic(default source), 1=speaker(monitor)
+    let mut child = std::process::Command::new("ffmpeg")
+        .args([
+            "-nostdin", "-y",
+            "-f", "pulse", "-i", "default",
+            "-f", "pulse", "-i", &monitor,
+            "-map", "0:a:0", "-map", "1:a:0",
+            "-c:a", "aac", "-b:a", "128k",
+            "-metadata:s:a:0", "title=Microphone",
+            "-metadata:s:a:1", "title=Speaker",
+        ])
+        .arg(&tmp_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to start ffmpeg: {}", e))?;
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    if let Some(status) = child.try_wait().map_err(|e| format!("ffmpeg check failed: {}", e))? {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("ffmpeg exited immediately: {} (check mic/speaker sources)", status));
+    }
+    *guard = Some(RecordingSession { owner_uid: owner_uid.to_string(), child, tmp_path, final_path, started_at: std::time::Instant::now() });
+    Ok(serde_json::json!({ "ok": true, "ownerId": owner_uid, "file": filename }))
+}
+
+fn stop_audio_recording(owner_uid: &str) -> Result<serde_json::Value, String> {
+    let mut guard = RECORDING.lock().map_err(|_| "recording lock poisoned".to_string())?;
+    let mut session = guard.take().ok_or_else(|| "no recording in progress".to_string())?;
+    if session.owner_uid != owner_uid {
+        let other = session.owner_uid.clone();
+        *guard = Some(session);
+        return Err(format!("recording belongs to another contact ({})", other));
+    }
+    let _ = nix_sigint(&session.child);
+    let status = session.child.wait().map_err(|e| format!("failed to wait for ffmpeg: {}", e))?;
+    let elapsed = session.started_at.elapsed().as_secs();
+    if !session.tmp_path.exists() {
+        return Err(format!("recording failed (ffmpeg exit: {})", status));
+    }
+    std::fs::rename(&session.tmp_path, &session.final_path).map_err(|e| format!("save error: {}", e))?;
+    let name = session.final_path.file_name().and_then(|s| s.to_str()).unwrap_or("recording.m4a").to_string();
+    Ok(serde_json::json!({ "ok": true, "file": name, "seconds": elapsed }))
+}
+
 /// `person_attachments_dir(...).join(safe_name)` for writes after validation.
 fn resolve_attachment_path(vault_root: &Path, uid: &str, name: &str) -> Result<PathBuf, String> {
     let safe = safe_attachment_name(name)?;
@@ -4228,6 +4326,24 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
             return Ok(json_response(StatusCode::OK, &serde_json::json!({
                 "ok": true, "added": outcome.added, "skipped": outcome.skipped, "content": outcome.content,
             })));
+        }
+
+        // POST /api/contacts/:id/recording/start|stop
+        if (rest.ends_with("/recording/start") || rest.ends_with("/recording/stop")) && method == Method::POST {
+            let is_start = rest.ends_with("/recording/start");
+            let suffix = if is_start { "/recording/start" } else { "/recording/stop" };
+            let id = urldecode(rest[..rest.len() - suffix.len()].trim_end_matches('/'));
+            let Some((root, contact_uid)) = resolve_attachment_owner(&state, &id) else { return Ok(not_found()); };
+            let dir = person_attachments_dir(&root, &contact_uid);
+            let result = if is_start {
+                start_audio_recording(&dir, &contact_uid)
+            } else {
+                stop_audio_recording(&contact_uid)
+            };
+            return match result {
+                Ok(v) => Ok(json_response(StatusCode::OK, &v)),
+                Err(e) => Ok(json_response(StatusCode::BAD_REQUEST, &serde_json::json!({ "ok": false, "error": e }))),
+            };
         }
 
         // /api/contacts/:id/attachments...

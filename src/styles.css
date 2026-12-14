@@ -580,3 +580,4 @@ section h2 .soft { opacity: .7; }
   padding: 14px 18px;
   border-top: 1px solid var(--border);
 }
+.btn.rec-active { color: #b42318; border-color: #f2b8b5; background: #fff5f5; }
