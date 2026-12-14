@@ -2955,8 +2955,16 @@ fn call_entries_for_rows(
         if date_ms < week_ago_ms || date_ms > now_ms + 5 * 60 * 1000 { continue; }
         let (date_prefix, hms) = format_call_timestamp(date_ms);
         let call_type = row.get("type").map(|v| call_type_name(v)).unwrap_or("UNKNOWN");
+        let number = row.get("number").cloned().unwrap_or_default();
+        let duration = row.get("duration").cloned().unwrap_or_else(|| "0".to_string());
         let name = row.get("name").cloned().unwrap_or_default();
-        out.push(call_review_entry(call_type, &name, &date_prefix, &hms));
+        let mut detail = format!("call_log type={} number={} duration={}s time={}", call_type, number, duration, hms);
+        if !name.is_empty() && name != "NULL" {
+            detail.push_str(&format!(" name={}", name));
+        }
+        let task = format!("- [x] {} {}", date_prefix, detail);
+        let date = date_prefix.split(" (").next().unwrap_or(&date_prefix).trim().to_string();
+        out.push(call_review_entry(task, &date, &hms));
     }
     out
 }
@@ -3001,16 +3009,8 @@ fn format_call_timestamp(ms: i64) -> (String, String) {
     ("1970-01-01 (W01-4)".to_string(), "00:00:00".to_string())
 }
 
-fn call_review_entry(call_type: &str, name: &str, date_prefix: &str, hms: &str) -> logyaml::ReviewEntry {
-    let date = date_prefix.split(" (").next().unwrap_or(date_prefix).trim();
-    let name = name.trim();
-    let name = if name == "NULL" { "" } else { name };
-    let task = if name.is_empty() {
-        call_type.to_string()
-    } else {
-        format!("{} {}", call_type, name)
-    };
-    logyaml::new_entry(format!("{} {}", date, hms.trim()), task, "call")
+fn call_review_entry(task: String, date: &str, hms: &str) -> logyaml::ReviewEntry {
+    logyaml::new_entry(format!("{} {}", date.trim(), hms.trim()), task, "call")
 }
 
 fn call_type_name(t: &str) -> &str {
@@ -5180,7 +5180,7 @@ mod call_recording_tests {
         ];
         let entries = call_entries_for_rows(&rows, &phones, now);
         assert_eq!(entries.len(), 2);
-        assert!(entries.iter().all(|e| e.task == "INCOMING John"));
+        assert!(entries.iter().all(|e| e.task.starts_with("- [x] ") && e.task.contains("call_log type=INCOMING ")));
         let mut once = logyaml::append_entries("", &entries).unwrap();
         assert_eq!(once.added, 2);
         let outcome = logyaml::append_entries(&once.content, &entries).unwrap();
@@ -5189,16 +5189,18 @@ mod call_recording_tests {
 
     #[test]
     fn call_row_becomes_review_entry() {
-        let e = call_review_entry("INCOMING", "John", "2026-12-14 (W50-1)", "10:30:15");
+        let task = "- [x] 2026-12-14 (W50-1) call_log type=INCOMING number=15550001111 duration=0s time=10:30:15 name=John";
+        let e = call_review_entry(task.to_string(), "2026-12-14", "10:30:15");
         assert_eq!(e.time, "2026-12-14 10:30:15");
-        assert_eq!(e.task, "INCOMING John");
+        assert_eq!(e.task, task);
         assert_eq!(e.kind, "call");
     }
 
     #[test]
     fn call_row_without_name_uses_type_only() {
-        let e = call_review_entry("MISSED", "NULL", "2026-12-14 (W50-1)", "10:30:15");
-        assert_eq!(e.task, "MISSED");
+        let task = "- [x] 2026-12-14 (W50-1) call_log type=MISSED number=15550001111 duration=0s time=10:30:15";
+        let e = call_review_entry(task.to_string(), "2026-12-14", "10:30:15");
+        assert_eq!(e.task, task);
     }
 
     #[test]

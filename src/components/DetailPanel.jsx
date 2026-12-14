@@ -418,6 +418,7 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
       const y = await fetchLogYaml(attachmentOwnerId)
       setYamlMtime(y.mtime || 0)
       await loadAttachments(attachmentOwnerId)
+      setLogOpen(false)
     } catch (e) {
       const payload = e.payload || {}
       if (e.status === 409) {
@@ -851,8 +852,8 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
                   )}
                 </div>
                 <div className="log-modal-actions">
-                  <button className="btn sm primary" onClick={() => saveYamlHandler(false)} disabled={yamlSaving || yamlConflict}>{yamlSaving ? 'Saving…' : 'Save log.yaml'}</button>
                   <button className="btn sm" onClick={() => { if (!yamlSaving) { setLogOpen(false); setYamlError('') } }} disabled={yamlSaving || yamlConflict}>Cancel</button>
+                  <button className="btn sm primary" onClick={() => saveYamlHandler(false)} disabled={yamlSaving || yamlConflict}>{yamlSaving ? 'Saving…' : 'Save'}</button>
                 </div>
               </div>
             </div>
