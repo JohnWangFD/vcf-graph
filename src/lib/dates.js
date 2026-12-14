@@ -52,11 +52,20 @@ export function todayTodoTemplate(now = new Date()) {
   return `- [] ${isoYear}-W${pad2(weekNo)}-${dayNum} `
 }
 
-export function upcomingEvents(contacts, now = new Date()) {
-  const today = localMonthDay(now)
-  const tomorrowDate = new Date(now)
-  tomorrowDate.setDate(now.getDate() + 1)
-  const tomorrow = localMonthDay(tomorrowDate)
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+
+function formatUpcomingWhen(offset, date) {
+  if (offset === 0) return 'Today'
+  if (offset === 1) return 'Tomorrow'
+  return `${WEEKDAYS[date.getDay()]} ${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`
+}
+
+export function upcomingEvents(contacts, now = new Date(), daysAhead = 7) {
+  const window = []
+  for (let offset = 0; offset <= daysAhead; offset++) {
+    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset)
+    window.push({ offset, md: localMonthDay(d), when: formatUpcomingWhen(offset, d) })
+  }
 
   const out = []
   const seen = new Set()
@@ -67,22 +76,21 @@ export function upcomingEvents(contacts, now = new Date()) {
     for (const [kind, value] of [['Birthday', c?.bday], ['Anniversary', c?.anniversary]]) {
       const md = getMonthDay(value)
       if (!md) continue
-      let when = null
-      if (sameMonthDay(md, today)) when = 'Today'
-      else if (sameMonthDay(md, tomorrow)) when = 'Tomorrow'
-      if (!when) continue
-      const key = `${id}|${kind}|${when}`
+      const hit = window.find(w => sameMonthDay(md, w.md))
+      if (!hit) continue
+      const key = `${id}|${kind}|${hit.offset}`
       if (seen.has(key)) continue
       seen.add(key)
-      out.push({ contactId: id, name, kind, when })
+      out.push({ contactId: id, name, kind, when: hit.when, dayOffset: hit.offset })
     }
   }
 
-  const order = { 'Birthday|Today': 0, 'Anniversary|Today': 1, 'Birthday|Tomorrow': 2, 'Anniversary|Tomorrow': 3 }
+  const kindOrder = { Birthday: 0, Anniversary: 1 }
   out.sort((a, b) => {
-    const oa = order[`${a.kind}|${a.when}`] ?? 9
-    const ob = order[`${b.kind}|${b.when}`] ?? 9
-    if (oa !== ob) return oa - ob
+    if (a.dayOffset !== b.dayOffset) return a.dayOffset - b.dayOffset
+    const ka = kindOrder[a.kind] ?? 9
+    const kb = kindOrder[b.kind] ?? 9
+    if (ka !== kb) return ka - kb
     return a.name.localeCompare(b.name)
   })
   return out

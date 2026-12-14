@@ -2,6 +2,18 @@ function normalizeNoteText(text) {
   return String(text ?? '').replace(/\\n/g, '\n').replace(/\r\n?/g, '\n')
 }
 
+function isTodoLine(line) {
+  return /^\s*-\s*\[(?:\s|)\]\s*(?:\S|$)/.test(line)
+}
+
+function isDoingLine(line) {
+  return /^\s*-\s*\[(?:-|\.)\]\s*(?:\S|$)/.test(line)
+}
+
+function isActiveTaskLine(line) {
+  return isTodoLine(line) || isDoingLine(line)
+}
+
 export function splitTodoNote(text) {
   const raw = normalizeNoteText(text)
   const lines = raw === '' ? [] : raw.split('\n')
@@ -12,7 +24,7 @@ export function splitTodoNote(text) {
       keep.push(line)
       continue
     }
-    if (/^\s*-\s*\[\s?\]\s+/.test(line) || /^\s*-\s*\[\s?\]\s*$/.test(line)) {
+    if (isActiveTaskLine(line)) {
       keep.push(line)
       continue
     }
@@ -116,7 +128,7 @@ function isoWeekToDate(year, week, day) {
 }
 
 function parseTodoDate(line) {
-  const m = String(line || '').match(/^\s*-\s*\[\s?\]\s+(\d{4}-\d{2}-\d{2}|\d{8}|\d{4}\/\d{2}\/\d{2}|\d{4}-[Ww]\d{2}-[1-7]|\d{4}[Ww]\d{2}[1-7])(?:[ T](\d{2}:\d{2}))?/)
+  const m = String(line || '').match(/^\s*-\s*\[(?:\s|-|\.|)\]\s+(\d{4}-\d{2}-\d{2}|\d{8}|\d{4}\/\d{2}\/\d{2}|\d{4}-[Ww]\d{2}-[1-7]|\d{4}[Ww]\d{2}[1-7])(?:[ T](\d{2}:\d{2}))?/)
   if (!m) return null
   const raw = m[1]
   let y, mo, d
@@ -141,32 +153,53 @@ function parseTodoDate(line) {
   return { year: y, month: mo, day: d, time: m[2] || '', key: `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}` }
 }
 
-export function extractUpcomingTodos(contacts, now = new Date()) {
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+
+function formatUpcomingWhen(offset, date) {
+  if (offset === 0) return 'Today'
+  if (offset === 1) return 'Tomorrow'
+  return `${WEEKDAYS[date.getDay()]} ${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`
+}
+
+function extractUpcomingBy(contacts, now, daysAhead, markerTest, stripRe) {
   const start = new Date(now.getFullYear(), now.getMonth(), now.getDate())
   const dayMs = 86400000
-  const keys = [0, 1].map(off => {
+  const keys = []
+  for (let off = 0; off <= daysAhead; off++) {
     const dt = new Date(start.getTime() + off * dayMs)
-    return { key: `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`, when: off === 0 ? 'Today' : 'Tomorrow' }
-  })
-  const byKey = new Map(keys.map(k => [k.key, k.when]))
+    keys.push({
+      key: `${dt.getFullYear()}-${pad2(dt.getMonth() + 1)}-${pad2(dt.getDate())}`,
+      when: formatUpcomingWhen(off, dt),
+      offset: off,
+    })
+  }
+  const byKey = new Map(keys.map(k => [k.key, k]))
   const out = []
   for (const c of contacts || []) {
     const note = normalizeNoteText(c?.note || '')
     if (!note) continue
     for (const line of note.split('\n')) {
-      if (!/^\s*-\s*\[\s?\]\s+/.test(line)) continue
+      if (!markerTest(line)) continue
       const pd = parseTodoDate(line)
       if (!pd) continue
-      const when = byKey.get(pd.key)
-      if (!when) continue
-      const text = line.replace(/^\s*-\s*\[\s?\]\s+/, '').trim()
-      out.push({ contactId: c.uid || c.id, name: c.name || 'Unnamed', when, date: pd.key, time: pd.time, text, line })
+      const hit = byKey.get(pd.key)
+      if (!hit) continue
+      const text = line.replace(stripRe, '').trim()
+      out.push({ contactId: c.uid || c.id, name: c.name || 'Unnamed', when: hit.when, date: pd.key, time: pd.time, text, line, dayOffset: hit.offset })
     }
   }
   out.sort((a, b) => {
-    if (a.when !== b.when) return a.when === 'Today' ? -1 : 1
+    if (a.dayOffset !== b.dayOffset) return a.dayOffset - b.dayOffset
     if (a.time !== b.time) return (a.time || '99:99').localeCompare(b.time || '99:99')
     return a.name.localeCompare(b.name)
   })
   return out
+}
+
+export function extractUpcomingTodos(contacts, now = new Date(), daysAhead = 7) {
+  return extractUpcomingBy(contacts, now, daysAhead, isTodoLine, /^\s*-\s*\[(?:\s|)\]\s+/)
+}
+
+export function extractUpcomingDoing(contacts, now = new Date(), daysAhead = 7) {
+  return extractUpcomingBy(contacts, now, daysAhead, isDoingLine, /^\s*-\s*\[(?:-|\.)\]\s+/)
 }

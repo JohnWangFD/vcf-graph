@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState } from 'react'
 import CategoryPicker from './CategoryPicker.jsx'
 import { upcomingEvents } from '../lib/dates.js'
-import { extractUpcomingTodos } from '../lib/todoNote.js'
+import { extractUpcomingTodos, extractUpcomingDoing } from '../lib/todoNote.js'
 
 const PREVIEW_COUNT = 3
 
@@ -10,7 +10,7 @@ export default function Sidebar ({
   onToggleCategory, onDisableAllCategories, onEnableAllCategories, onOnlyOwnedCompaniesChange,
   search, onSearchChange,
   showHiddenVcfs, onToggleShowHiddenVcfs,
-  onRelayout, onFit, onReload, onCreateContact, folders, onSelectFolder, hasData, error, loading,
+  onRelayout, layouting, onFit, onReload, onCreateContact, folders, onSelectFolder, hasData, error, loading,
   contacts, onSelectPerson
 }) {
   const inputRef = useRef(null)
@@ -25,6 +25,9 @@ export default function Sidebar ({
 
   const upcoming = useMemo(() => upcomingEvents(contacts || []), [contacts])
   const upcomingTodos = useMemo(() => extractUpcomingTodos(contacts || []), [contacts])
+  const upcomingDoing = useMemo(() => extractUpcomingDoing(contacts || []), [contacts])
+  const nearUpcoming = useMemo(() => upcoming.filter(e => (e.dayOffset ?? 0) <= 1), [upcoming])
+  const nearTodos = useMemo(() => upcomingTodos.filter(t => (t.dayOffset ?? 0) <= 1), [upcomingTodos])
   const searchResults = useMemo(() => {
     const q = search.trim().toLowerCase()
     const qCompact = q.replace(/\s+/g, '')
@@ -251,22 +254,12 @@ export default function Sidebar ({
             </div>
           )}
         </div>
-        {upcomingTodos.length > 0 && (
+        {upcomingDoing.length > 0 && (
           <div className="upcoming">
             <div className="upcoming-head">
-              <span className="upcoming-title">Todo</span>
-              {upcomingTodos.length > PREVIEW_COUNT && (
-                <button
-                  type="button"
-                  className="upcoming-toggle"
-                  aria-expanded={todosExpanded}
-                  onClick={() => setTodosExpanded(v => !v)}
-                >
-                  {todosExpanded ? 'hide' : 'more'}
-                </button>
-              )}
+              <span className="upcoming-title">Doing</span>
             </div>
-            {(todosExpanded ? upcomingTodos : upcomingTodos.slice(0, PREVIEW_COUNT)).map((t, i) => (
+            {upcomingDoing.map((t, i) => (
               <button
                 key={`${t.contactId}-${t.date}-${t.time}-${i}`}
                 type="button"
@@ -279,11 +272,48 @@ export default function Sidebar ({
             ))}
           </div>
         )}
-        {upcoming.length > 0 && (
+        {upcomingTodos.length > 0 && (() => {
+          const collapsed = nearTodos.slice(0, PREVIEW_COUNT)
+          const visible = todosExpanded ? upcomingTodos : collapsed
+          const hasMore = upcomingTodos.length > collapsed.length
+          return (
+          <div className="upcoming">
+            <div className="upcoming-head">
+              <span className="upcoming-title">Todo</span>
+              {hasMore && (
+                <button
+                  type="button"
+                  className="upcoming-toggle"
+                  aria-expanded={todosExpanded}
+                  onClick={() => setTodosExpanded(v => !v)}
+                >
+                  {todosExpanded ? 'hide' : 'more'}
+                </button>
+              )}
+            </div>
+            {visible.map((t, i) => (
+              <button
+                key={`${t.contactId}-${t.date}-${t.time}-${i}`}
+                type="button"
+                className="upcoming-line"
+                onClick={() => onSelectPerson?.(t.contactId)}
+                title={`${t.name} — ${String(t.text).replace(/\\n/g, '\n')}`}
+              >
+                {t.name} — {String(t.text).replace(/\\n/g, '\n')}
+              </button>
+            ))}
+          </div>
+          )
+        })()}
+        {upcoming.length > 0 && (() => {
+          const collapsed = nearUpcoming.slice(0, PREVIEW_COUNT)
+          const visible = eventsExpanded ? upcoming : collapsed
+          const hasMore = upcoming.length > collapsed.length
+          return (
           <div className="upcoming">
             <div className="upcoming-head">
               <span className="upcoming-title">Birthday / Anniversary</span>
-              {upcoming.length > PREVIEW_COUNT && (
+              {hasMore && (
                 <button
                   type="button"
                   className="upcoming-toggle"
@@ -294,9 +324,9 @@ export default function Sidebar ({
                 </button>
               )}
             </div>
-            {(eventsExpanded ? upcoming : upcoming.slice(0, PREVIEW_COUNT)).map(e => (
+            {visible.map(e => (
               <button
-                key={`${e.contactId}-${e.kind}-${e.when}`}
+                key={`${e.contactId}-${e.kind}-${e.dayOffset ?? e.when}`}
                 type="button"
                 className="upcoming-line"
                 onClick={() => onSelectPerson?.(e.contactId)}
@@ -306,7 +336,8 @@ export default function Sidebar ({
               </button>
             ))}
           </div>
-        )}
+          )
+        })()}
       </section>
 
       <section>
@@ -314,7 +345,7 @@ export default function Sidebar ({
           <h2>View</h2>
           <div className="btn-row">
             <button className="btn sm" onClick={onFit} disabled={!hasData}>Fit view</button>
-            <button className="btn sm" onClick={onRelayout} disabled={!hasData}>Re-layout</button>
+            <button className="btn sm" onClick={onRelayout} disabled={!hasData || layouting}>{layouting ? 'Layouting…' : 'Re-layout'}</button>
           </div>
         </div>
         <label className="check">

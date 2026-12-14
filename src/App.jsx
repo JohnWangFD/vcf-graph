@@ -22,6 +22,7 @@ export default function App () {
   const [dragging, setDragging] = useState(false)
   const [error, setError] = useState(null)
   const [loading, setLoading] = useState(true)
+  const [layouting, setLayouting] = useState(false)
   const [saving, setSaving] = useState(false)
   const [callSessionActive, setCallSessionActive] = useState(false)
   const [hover, setHover] = useState(null) // { data, pos }
@@ -274,6 +275,20 @@ export default function App () {
     }
   }
 
+  const onRelayout = useCallback(async () => {
+    setLayouting(true)
+    setError(null)
+    try {
+      const pos = await recomputeLayout({ hiddenCategories: filters.hiddenCategories })
+      setPositions(pos)
+      actionsRef.current?.relayout?.()
+    } catch (e) {
+      setError('Layout failed: ' + (e.message || String(e)))
+    } finally {
+      setLayouting(false)
+    }
+  }, [filters.hiddenCategories])
+
   const onDragOver = e => {
     e.preventDefault()
     if ([...e.dataTransfer.types].includes('Files')) setDragging(true)
@@ -300,7 +315,8 @@ export default function App () {
         onSearchChange={setSearch}
         showHiddenVcfs={showHiddenVcfs}
         onToggleShowHiddenVcfs={() => setShowHiddenVcfs(v => !v)}
-        onRelayout={async () => { try { const pos = await recomputeLayout({ hiddenCategories: filters.hiddenCategories }); setPositions(pos) } catch(e){} ; actionsRef.current?.relayout() }}
+        onRelayout={onRelayout}
+        layouting={layouting}
         onFit={() => actionsRef.current?.fit()}
         onReload={() => load()}
         onCreateContact={onCreateContact}
@@ -317,6 +333,12 @@ export default function App () {
 
       <main className="main">
         {loading && <div className="loading">Loading contacts…</div>}
+        {layouting && !loading && (
+          <div className="layout-progress" role="status" aria-live="polite">
+            <div className="layout-progress-bar"><div className="layout-progress-fill" /></div>
+            <span className="layout-progress-text">Calculating cluster layout…</span>
+          </div>
+        )}
         <GraphView
           nodes={graph.nodes}
           edges={graph.edges}
