@@ -1549,7 +1549,7 @@ fn file_mtime_secs(path: &Path) -> u64 {
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as u64)
+        .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
 
