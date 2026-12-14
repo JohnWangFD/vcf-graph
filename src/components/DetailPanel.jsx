@@ -673,10 +673,11 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
     setRecError('')
     try {
       if (recOwnerId === ownerId) {
-        await stopRecording(ownerId)
+        const res = await stopRecording(ownerId)
         setRecOwnerId('')
         setRecStartedAt(0)
         await loadAttachments(ownerId)
+        if (res?.warning) setRecError(res.warning)
       } else if (recOwnerId) {
         throw new Error('Recording already in progress for another contact')
       } else {

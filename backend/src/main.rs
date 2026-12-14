@@ -1505,6 +1505,7 @@ struct RecordingSession {
     child: std::process::Child,
     tmp_path: PathBuf,
     final_path: PathBuf,
+    stderr_path: PathBuf,
     started_at: std::time::Instant,
 }
 
@@ -1552,6 +1553,9 @@ fn start_audio_recording(dir: &Path, owner_uid: &str) -> Result<serde_json::Valu
     let tmp_path = dir.join(format!(".{}.tmp.m4a", filename));
     let sink = pactl_default_sink()?;
     let monitor = format!("{}.monitor", sink);
+    let stderr_path = dir.join(format!(".{}.ffmpeg.log", filename));
+    let stderr_file = std::fs::File::create(&stderr_path).map_err(|e| format!("log file error: {}", e))?;
+    let stderr_file2 = stderr_file.try_clone().map_err(|e| format!("log file error: {}", e))?;
     // 2 tracks: 0=mic(default source), 1=speaker(monitor)
     let mut child = std::process::Command::new("ffmpeg")
         .args([
@@ -1566,16 +1570,30 @@ fn start_audio_recording(dir: &Path, owner_uid: &str) -> Result<serde_json::Valu
         .arg(&tmp_path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(stderr_file))
         .spawn()
         .map_err(|e| format!("failed to start ffmpeg: {}", e))?;
     std::thread::sleep(std::time::Duration::from_millis(300));
     if let Some(status) = child.try_wait().map_err(|e| format!("ffmpeg check failed: {}", e))? {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("ffmpeg exited immediately: {} (check mic/speaker sources)", status));
+        let log_tail = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+        let _ = std::fs::remove_file(&stderr_path);
+        let tail = log_tail.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ");
+        return Err(format!("ffmpeg exited immediately: {} (check mic/speaker sources). {}", status, tail));
     }
-    *guard = Some(RecordingSession { owner_uid: owner_uid.to_string(), child, tmp_path, final_path, started_at: std::time::Instant::now() });
-    Ok(serde_json::json!({ "ok": true, "ownerId": owner_uid, "file": filename }))
+    drop(stderr_file2);
+    *guard = Some(RecordingSession { owner_uid: owner_uid.to_string(), child, tmp_path, final_path, stderr_path, started_at: std::time::Instant::now() });
+    Ok(serde_json::json!({ "ok": true, "ownerId": owner_uid, "file": filename, "mic": "default", "speakerMonitor": monitor }))
+}
+
+fn ffprobe_audio_stream_count(path: &Path) -> Option<usize> {
+    let out = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0"])
+        .arg(path)
+        .output().ok()?;
+    if !out.status.success() { return None; }
+    let n = String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).count();
+    Some(n)
 }
 
 fn stop_audio_recording(owner_uid: &str) -> Result<serde_json::Value, String> {
@@ -1589,12 +1607,21 @@ fn stop_audio_recording(owner_uid: &str) -> Result<serde_json::Value, String> {
     let _ = nix_sigint(&session.child);
     let status = session.child.wait().map_err(|e| format!("failed to wait for ffmpeg: {}", e))?;
     let elapsed = session.started_at.elapsed().as_secs();
+    let log_tail = std::fs::read_to_string(&session.stderr_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&session.stderr_path);
     if !session.tmp_path.exists() {
-        return Err(format!("recording failed (ffmpeg exit: {})", status));
+        let tail = log_tail.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ");
+        return Err(format!("recording failed (ffmpeg exit: {}). {}", status, tail));
     }
     std::fs::rename(&session.tmp_path, &session.final_path).map_err(|e| format!("save error: {}", e))?;
     let name = session.final_path.file_name().and_then(|s| s.to_str()).unwrap_or("recording.m4a").to_string();
-    Ok(serde_json::json!({ "ok": true, "file": name, "seconds": elapsed }))
+    let audio_streams = ffprobe_audio_stream_count(&session.final_path);
+    let warning = match audio_streams {
+        Some(n) if n < 2 => Some(format!("recording has {} audio track(s); expected 2 (mic+speaker). Check speaker monitor source.", n)),
+        None => Some("could not verify audio tracks (ffprobe missing?)".to_string()),
+        _ => None,
+    };
+    Ok(serde_json::json!({ "ok": true, "file": name, "seconds": elapsed, "audioStreams": audio_streams, "warning": warning }))
 }
 
 /// `person_attachments_dir(...).join(safe_name)` for writes after validation.
