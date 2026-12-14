@@ -3016,6 +3016,18 @@ fn format_call_timestamp(ms: i64) -> (String, String) {
     ("1970-01-01 (W01-4)".to_string(), "00:00:00".to_string())
 }
 
+fn call_review_entry(call_type: &str, name: &str, date_prefix: &str, hms: &str) -> logyaml::ReviewEntry {
+    let date = date_prefix.split(" (").next().unwrap_or(date_prefix).trim();
+    let name = name.trim();
+    let name = if name == "NULL" { "" } else { name };
+    let task = if name.is_empty() {
+        call_type.to_string()
+    } else {
+        format!("{} {}", call_type, name)
+    };
+    logyaml::new_entry(format!("{} {}", date, hms.trim()), task, "call")
+}
+
 fn call_type_name(t: &str) -> &str {
     match t.trim() {
         "1" => "INCOMING",
@@ -4024,6 +4036,7 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
             let rows = parse_call_log_rows(&stdout);
 
             let mut matched_lines: Vec<String> = Vec::new();
+            let mut review_entries: Vec<logyaml::ReviewEntry> = Vec::new();
             for row in &rows {
                 let number = row.get("number").cloned().unwrap_or_default();
                 if !phone_matches(&contact.phones, &number) { continue; }
@@ -4036,6 +4049,7 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
                 let mut detail = format!("call_log type={} number={} duration={}s time={}", call_type, number, duration, hms);
                 if !name.is_empty() && name != "NULL" { detail.push_str(&format!(" name={}", name)); }
                 matched_lines.push(format!("- [x] {} {}", date_prefix, detail));
+                review_entries.push(call_review_entry(call_type, &name, &date_prefix, &hms));
             }
 
             if matched_lines.is_empty() {
@@ -4057,6 +4071,17 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
             if new_lines.is_empty() {
                 return Ok(json_response(StatusCode::OK, &serde_json::json!({ "ok": true, "imported": 0, "matched": matched_lines.len(), "scanned": rows.len(), "message": "No new call log lines (all duplicates)" })));
             }
+            let yaml_path = dir.join("log.yaml");
+            let existing_yaml = std::fs::read_to_string(&yaml_path).unwrap_or_default();
+            let yaml_outcome = match logyaml::append_entries(&existing_yaml, &review_entries) {
+                Ok(o) => o,
+                Err(e) => return Ok(json_response(StatusCode::INTERNAL_SERVER_ERROR, &serde_json::json!({ "ok": false, "error": format!("log.yaml: {}", e.error) }))),
+            };
+            if yaml_outcome.added > 0 {
+                if let Err(e) = logyaml::write_log_yaml(&yaml_path, &yaml_outcome.content) {
+                    return Ok(json_response(StatusCode::INTERNAL_SERVER_ERROR, &serde_json::json!({ "ok": false, "error": format!("log.yaml write error: {}", e) })));
+                }
+            }
             let mut out = existing;
             if !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
             out.push_str(&new_lines.join("\n"));
@@ -4073,6 +4098,7 @@ async fn handle(req: Request<Body>, state: State) -> Result<Response<Body>, hype
             return Ok(json_response(StatusCode::OK, &serde_json::json!({
                 "ok": true,
                 "imported": new_lines.len(),
+                "reviews_added": yaml_outcome.added,
                 "matched": matched_lines.len(),
                 "scanned": rows.len(),
                 "message": format!("Imported {} call log line(s)", new_lines.len())
@@ -5221,6 +5247,20 @@ mod uid_change_tests {
 #[cfg(test)]
 mod call_recording_tests {
     use super::*;
+
+    #[test]
+    fn call_row_becomes_review_entry() {
+        let e = call_review_entry("INCOMING", "John", "2026-12-14 (W50-1)", "10:30:15");
+        assert_eq!(e.time, "2026-12-14 10:30:15");
+        assert_eq!(e.task, "INCOMING John");
+        assert_eq!(e.kind, "call");
+    }
+
+    #[test]
+    fn call_row_without_name_uses_type_only() {
+        let e = call_review_entry("MISSED", "NULL", "2026-12-14 (W50-1)", "10:30:15");
+        assert_eq!(e.task, "MISSED");
+    }
 
     #[test]
     fn parse_bluez_output_node_finds_bt_node() {
