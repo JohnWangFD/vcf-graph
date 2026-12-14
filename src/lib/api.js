@@ -68,6 +68,41 @@ export async function fetchLog(id) {
   return r.json()
 }
 
+export async function fetchLogYaml(id) {
+  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/log-yaml`)
+  if (!r.ok) throw new Error('HTTP ' + r.status)
+  return r.json()
+}
+
+export async function saveLogYaml(id, content, mtime) {
+  const payload = { content }
+  if (typeof mtime === 'number' && mtime > 0) payload.mtime = mtime
+  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/log-yaml`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  })
+  if (!r.ok) {
+    let body = null
+    try { body = await r.json() } catch { body = null }
+    const err = new Error(body?.error || ('HTTP ' + r.status))
+    err.status = r.status
+    err.payload = body
+    throw err
+  }
+  return r.json()
+}
+
+export async function appendReviews(id, entries) {
+  const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/reviews`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ entries })
+  })
+  if (!r.ok) throw new Error('HTTP ' + r.status)
+  return r.json()
+}
+
 export async function saveLog(id, content) {
   const r = await fetch(`${BASE}/api/contacts/${encodeURIComponent(id)}/log`, {
     method: 'PUT',

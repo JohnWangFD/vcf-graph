@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import QRCode from 'react-qr-code'
-import { fetchAttachments, fetchContact, fetchFolders, fetchLog, hideContactVcf, moveContact, openAttachmentFolder, saveLog, attachmentUrl, smartCall, endCall, sendSms, pullScreenRecording, exportContactAndroid, exportCategoryAndroid, unhideContactVcf, fetchContactSource, saveContactSource, importCallLog } from '../lib/api.js'
+import { appendReviews, fetchAttachments, fetchContact, fetchFolders, fetchLog, fetchLogYaml, hideContactVcf, saveLogYaml, moveContact, openAttachmentFolder, saveLog, attachmentUrl, smartCall, endCall, sendSms, pullScreenRecording, exportContactAndroid, exportCategoryAndroid, unhideContactVcf, fetchContactSource, saveContactSource, importCallLog } from '../lib/api.js'
 import { appendToLog, splitTodoNote } from '../lib/todoNote.js'
 import { fileToSquareJpeg } from '../lib/image.js'
 import { contactToVcardQr } from '../lib/vcard.js'
@@ -110,6 +110,13 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
   const [logDraft, setLogDraft] = useState('')
   const [logSaving, setLogSaving] = useState(false)
   const [logError, setLogError] = useState('')
+  const [logTab, setLogTab] = useState('yaml')
+  const [yamlDraft, setYamlDraft] = useState('')
+  const [yamlMtime, setYamlMtime] = useState(0)
+  const [yamlSaving, setYamlSaving] = useState(false)
+  const [yamlError, setYamlError] = useState('')
+  const [yamlWarnings, setYamlWarnings] = useState([])
+  const [yamlConflict, setYamlConflict] = useState(false)
   const [callBusy, setCallBusy] = useState('')
   const [callMsg, setCallMsg] = useState(null)
   const [endBusy, setEndBusy] = useState('')
@@ -395,12 +402,59 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
   const openLog = async () => {
     if (!attachmentOwnerId) return
     setLogError('')
+    setYamlError('')
+    setYamlWarnings([])
+    setYamlConflict(false)
+    setLogTab('yaml')
     try {
-      const n = await fetchLog(attachmentOwnerId)
+      const [n, y] = await Promise.all([
+        fetchLog(attachmentOwnerId),
+        fetchLogYaml(attachmentOwnerId)
+      ])
       setLogDraft(n.content || '')
+      setYamlDraft(y.content || '')
+      setYamlMtime(y.mtime || 0)
       setLogOpen(true)
     } catch (e) {
       setLogError(e.message || 'Failed to load log')
+    }
+  }
+
+  const saveYamlHandler = async (force = false) => {
+    if (!attachmentOwnerId) return
+    setYamlSaving(true)
+    setYamlError('')
+    try {
+      const res = await saveLogYaml(attachmentOwnerId, yamlDraft, force ? null : yamlMtime)
+      setYamlWarnings(res.warnings || [])
+      setYamlConflict(false)
+      const y = await fetchLogYaml(attachmentOwnerId)
+      setYamlMtime(y.mtime || 0)
+      await loadAttachments(attachmentOwnerId)
+    } catch (e) {
+      const payload = e.payload || {}
+      if (e.status === 409) {
+        setYamlConflict(true)
+        setYamlMtime(payload.mtime || yamlMtime)
+        setYamlError('log.yaml changed on disk')
+      } else {
+        setYamlError(`${payload.path ? payload.path + ': ' : ''}${payload.error || e.message || 'Failed to save'}`)
+      }
+    } finally {
+      setYamlSaving(false)
+    }
+  }
+
+  const reloadYaml = async () => {
+    if (!attachmentOwnerId) return
+    try {
+      const y = await fetchLogYaml(attachmentOwnerId)
+      setYamlDraft(y.content || '')
+      setYamlMtime(y.mtime || 0)
+      setYamlConflict(false)
+      setYamlError('')
+    } catch (e) {
+      setYamlError(e.message || 'Failed to reload')
     }
   }
 
@@ -422,15 +476,18 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
   useEffect(() => {
     if (!logOpen) return
     const onKey = (e) => {
-      if (e.key === 'Escape' && !logSaving) { setLogOpen(false); setLogError(''); return }
+      const busy = logSaving || yamlSaving
+      if (e.key === 'Escape' && !busy) { setLogOpen(false); setLogError(''); return }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault()
-        if (!logSaving) saveLogHandler()
+        if (busy) return
+        if (logTab === 'yaml') saveYamlHandler()
+        else saveLogHandler()
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [logOpen, logSaving, saveLogHandler])
+  }, [logOpen, logSaving, yamlSaving, logTab, saveLogHandler, saveYamlHandler])
 
   const insertNoteTemplate = () => {
     const tpl = todayTodoTemplate()
@@ -459,6 +516,7 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
     setNoteMsg(null)
     try {
       if (moveToLog !== '' && draft.uid) {
+        await appendReviews(draft.uid, moveToLog.split('\n').filter(l => l.trim()).map(task => ({ task, kind: 'note' })))
         const existing = await fetchLog(draft.uid)
         const nextLog = appendToLog(existing?.content || '', moveToLog)
         await saveLog(draft.uid, nextLog)
@@ -565,6 +623,11 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
           const existing = await fetchLog(pending.uid)
           const nextLog = appendToLog(existing?.content || '', line)
           await saveLog(pending.uid, nextLog)
+          try {
+            await appendReviews(pending.uid, [{ task: line.replace(/^-\s*/, ''), kind: 'note' }])
+          } catch (e2) {
+            text += ` · Log yaml failed: ${e2.message || 'unknown'}`
+          }
           if (draft?.uid === pending.uid) await loadAttachments(pending.uid)
           text += ' · Logged'
         } catch (e) {
@@ -791,32 +854,63 @@ export default function DetailPanel ({ selected, graph, onClose, onFocusPerson, 
           {attachments?.log?.exists && (
             <div className="note-preview" title="log.md preview" style={{ whiteSpace: 'pre-wrap' }}>{attachments.log.preview || '(empty log)'}</div>
           )}
+          {attachments?.log_yaml?.exists && (
+            <div className="note-preview" title="log.yaml preview" style={{ whiteSpace: 'pre-wrap' }}>{attachments.log_yaml.preview || '(empty log.yaml)'}</div>
+          )}
           {callLogMsg && <div className={`call-msg ${callLogMsg.ok ? 'ok' : 'err'}`} style={{ marginBottom: 6 }}>{callLogMsg.text}</div>}
           {attError && <div className="photo-error">{attError}</div>}
           {!logOpen && logError && <div className="photo-error">{logError}</div>}
           {logOpen && (
-            <div className="log-modal-overlay" onClick={() => { if (!logSaving) { setLogOpen(false); setLogError('') } }}>
+            <div className="log-modal-overlay" onClick={() => { if (!logSaving && !yamlSaving) { setLogOpen(false); setLogError(''); setYamlError('') } }}>
               <div className="log-modal" onClick={e => e.stopPropagation()}>
                 <div className="log-modal-header">
                   <div>
-                    <h4 style={{ margin: 0 }}>Edit log.md</h4>
+                    <h4 style={{ margin: 0 }}>Edit log</h4>
                     <div className="hint" style={{ marginTop: 4 }}>{attachmentOwnerLabel}</div>
                   </div>
-                  <button className="btn sm" onClick={() => { if (!logSaving) { setLogOpen(false); setLogError('') } }}>Close</button>
+                  <button className="btn sm" onClick={() => { if (!logSaving && !yamlSaving) { setLogOpen(false); setLogError(''); setYamlError('') } }}>Close</button>
                 </div>
                 <div className="log-modal-body">
-                  <textarea
-                    className="edit-input log-modal-textarea"
-                    value={logDraft}
-                    onChange={e => setLogDraft(e.target.value)}
-                    placeholder="Write markdown log…"
-                    spellCheck={false}
-                  />
+                  <div className="btn-row" style={{ marginBottom: 8 }}>
+                    <button className={`btn sm ${logTab === 'yaml' ? 'primary' : ''}`} onClick={() => setLogTab('yaml')}>log.yaml</button>
+                    <button className={`btn sm ${logTab === 'md' ? 'primary' : ''}`} onClick={() => setLogTab('md')}>log.md</button>
+                  </div>
+                  {logTab === 'yaml' ? (
+                    <textarea
+                      className="edit-input log-modal-textarea"
+                      value={yamlDraft}
+                      onChange={e => setYamlDraft(e.target.value)}
+                      placeholder={'version: 1\nreviews:\nproperties: []\n'}
+                      spellCheck={false}
+                    />
+                  ) : (
+                    <textarea
+                      className="edit-input log-modal-textarea"
+                      value={logDraft}
+                      onChange={e => setLogDraft(e.target.value)}
+                      placeholder="Write markdown log…"
+                      spellCheck={false}
+                    />
+                  )}
+                  {logTab === 'yaml' && yamlWarnings.length > 0 && (
+                    <div className="hint" style={{ marginTop: 6 }}>{yamlWarnings.join('; ')}</div>
+                  )}
+                  {logTab === 'yaml' && yamlError && (
+                    <div className="photo-error" style={{ marginTop: 6 }}>{yamlError}</div>
+                  )}
+                  {logTab === 'yaml' && yamlConflict && (
+                    <div className="btn-row" style={{ marginTop: 8 }}>
+                      <button className="btn sm" onClick={reloadYaml} disabled={yamlSaving}>Reload</button>
+                      <button className="btn sm" onClick={() => saveYamlHandler(true)} disabled={yamlSaving}>Overwrite</button>
+                    </div>
+                  )}
                 </div>
-                {logError && <div className="photo-error" style={{ margin: '0 16px 12px' }}>{logError}</div>}
+                {logTab === 'md' && logError && <div className="photo-error" style={{ margin: '0 16px 12px' }}>{logError}</div>}
                 <div className="log-modal-actions">
-                  <button className="btn sm primary" onClick={saveLogHandler} disabled={logSaving}>{logSaving ? 'Saving…' : 'Save log'}</button>
-                  <button className="btn sm" onClick={() => { if (!logSaving) { setLogOpen(false); setLogError('') } }} disabled={logSaving}>Cancel</button>
+                  {logTab === 'yaml'
+                    ? <button className="btn sm primary" onClick={() => saveYamlHandler(false)} disabled={yamlSaving}>{yamlSaving ? 'Saving…' : 'Save log.yaml'}</button>
+                    : <button className="btn sm primary" onClick={saveLogHandler} disabled={logSaving}>{logSaving ? 'Saving…' : 'Save log'}</button>}
+                  <button className="btn sm" onClick={() => { if (!logSaving && !yamlSaving) { setLogOpen(false); setLogError(''); setYamlError('') } }} disabled={logSaving || yamlSaving}>Cancel</button>
                 </div>
               </div>
             </div>
